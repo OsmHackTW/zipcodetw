@@ -15,6 +15,20 @@ def test_address_init_subno():
     assert Address('臺北市大安區市府路1之1號').tokens == expected_tokens
     assert Address('臺北市大安區市府路1之1號').tokens == expected_tokens
 
+def test_address_init_multi_level_subno():
+
+    # Only the first level of the sub-number is kept; the deeper levels don't
+    # appear in the directory of Chunghwa Post.
+
+    expected_tokens = [('', '', '南投', '縣'), ('', '', '草屯', '鎮'), ('', '', '中正', '路'), ('254', '之85', '', '巷'), ('3', '', '', '弄'), ('2', '', '', '號')]
+    assert Address('南投縣草屯鎮中正路254之85之11巷3弄2號').tokens == expected_tokens
+    assert Address('南投縣草屯鎮中正路254-85-11巷3弄2號').tokens == expected_tokens
+    assert Address('南投縣草屯鎮中正路254之85之11之7巷3弄2號').tokens == expected_tokens
+
+    expected_tokens = [('', '', '南投', '縣'), ('', '', '草屯', '鎮'), ('', '', '中正', '路'), ('254', '之85', '', '號')]
+    assert Address('南投縣草屯鎮中正路254之85之11號').tokens == expected_tokens
+    assert Address('南投縣草屯鎮中正路254之85之11').tokens == [('', '', '南投', '縣'), ('', '', '草屯', '鎮'), ('', '', '中正', '路'), ('254', '之85', '', '')]
+
 def test_address_init_tricky_input():
 
     assert Address('桃園縣中壢市普義').tokens == [('', '', '桃園', '縣'), ('', '', '中壢', '市'), ('', '', '普義', '')]
@@ -280,6 +294,43 @@ def test_rule_match_subno():
     assert     rule.match(Address('臺中市西屯區西屯路3段西平南巷4號'))
     assert     rule.match(Address('臺中市西屯區西屯路3段西平南巷4-1號'))
 
+def test_rule_match_multi_level_subno():
+
+    rule = Rule('南投縣草屯鎮中正路連 234號至 484號')
+    assert     rule.match(Address('南投縣草屯鎮中正路254之85之11巷3弄2號'))
+    assert     rule.match(Address('南投縣草屯鎮中正路400之85之11巷3弄2號'))
+    assert not rule.match(Address('南投縣草屯鎮中正路233之85之11巷3弄2號'))
+    assert not rule.match(Address('南投縣草屯鎮中正路485之85之11巷3弄2號'))
+
+def test_rule_match_subno_within_upper_bound():
+
+    # An upper bound without a sub-number covers all of its sub-numbers.
+
+    rule = Rule('南投縣草屯鎮中正路連 234號至 484號')
+    assert not rule.match(Address('南投縣草屯鎮中正路233之85號'))
+    assert     rule.match(Address('南投縣草屯鎮中正路234之85號'))
+    assert     rule.match(Address('南投縣草屯鎮中正路484號'))
+    assert     rule.match(Address('南投縣草屯鎮中正路484之85號'))
+    assert     rule.match(Address('南投縣草屯鎮中正路484之85之11巷3弄2號'))
+    assert not rule.match(Address('南投縣草屯鎮中正路485號'))
+    assert not rule.match(Address('南投縣草屯鎮中正路485之85號'))
+
+    rule = Rule('臺北市中山區一江街單  19號以下')
+    assert     rule.match(Address('臺北市中山區一江街19號'))
+    assert     rule.match(Address('臺北市中山區一江街19之1號'))
+    assert not rule.match(Address('臺北市中山區一江街20之1號'))
+    assert not rule.match(Address('臺北市中山區一江街21之1號'))
+
+    # But an upper bound with a sub-number is still exact.
+
+    rule = Rule('臺北市中正區中華路１段單  25之   3號以下')
+    assert     rule.match(Address('臺北市中正區中華路1段25之3號'))
+    assert not rule.match(Address('臺北市中正區中華路1段25之4號'))
+
+    rule = Rule('臺北市松山區八德路二段連 342號至 342之   1號')
+    assert     rule.match(Address('臺北市松山區八德路二段342之1號'))
+    assert not rule.match(Address('臺北市松山區八德路二段342之2號'))
+
 from zipcodetw.util import Directory
 
 class TestDirectory:
@@ -416,3 +467,26 @@ class TestDirectory:
         assert self.dir_.find('大埔街') == ''
         assert self.dir_.find('台北市大埔街') == '10068'
         assert self.dir_.find('苗栗縣大埔街') == '36046'
+
+def test_find_multi_level_subno():
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+542024,南投縣,草屯鎮,中正路,連 130號至 233號
+542023,南投縣,草屯鎮,中正路,連 234號至 484號
+542021,南投縣,草屯鎮,中正路,連 485號至 601號
+542023,南投縣,草屯鎮,中正路南埔巷,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('南投縣草屯鎮南埔里21鄰中正路254之85之11巷3弄2號') == '542023'
+        assert dir_.find('南投縣草屯鎮中正路254之85之11巷3弄2號') == '542023'
+        assert dir_.find('南投縣草屯鎮中正路254-85-11巷3弄2號') == '542023'
+        assert dir_.find('南投縣草屯鎮中正路200之85之11巷3弄2號') == '542024'
+        assert dir_.find('南投縣草屯鎮中正路485之85之11巷3弄2號') == '542021'
+        assert dir_.find('南投縣草屯鎮中正路233之85號') == '542024'
+        assert dir_.find('南投縣草屯鎮中正路484之85號') == '542023'
+        assert dir_.find('南投縣草屯鎮中正路484之85之11巷3弄2號') == '542023'
+    finally:
+        dir_.close()

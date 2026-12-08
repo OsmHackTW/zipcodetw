@@ -11,6 +11,8 @@ class Address:
         (?:
             (?P<no>\d+)
             (?P<subno>之\d+)?
+            # the deeper levels of the sub-number are dropped, e.g., 1之2之3號
+            (?:之\d+)*
             (?=[巷弄號樓]|$)
             |
             (?P<name>.+?)
@@ -18,7 +20,7 @@ class Address:
         (?:
             (?P<unit>[縣市鄉鎮市區村里鄰路街段巷弄號樓])
             |
-            (?=\d+(?:之\d+)?[巷弄號樓]|$)
+            (?=\d+(?:之\d+)*[巷弄號樓]|$)
         )
     ''', re.X)
 
@@ -178,14 +180,21 @@ class Rule(Address):
 
         my_no_pair      = self.parse(-1)
         my_asst_no_pair = self.parse(-2)
+
+        # An upper bound without a sub-number covers all of its sub-numbers,
+        # e.g., 484之85號 is within 至484號; but 25之4號 isn't within 25之3號以下.
+        is_within_my_no = his_no_pair <= my_no_pair or (
+            my_no_pair[1] == 0 and his_no_pair[0] == my_no_pair[0]
+        )
+
         for rt in self.rule_tokens:
             if (
                 (rt == '單'         and not his_no_pair[0] & 1 == 1) or
                 (rt == '雙'         and not his_no_pair[0] & 1 == 0) or
                 (rt == '以上'       and not his_no_pair >= my_no_pair) or
-                (rt == '以下'       and not his_no_pair <= my_no_pair) or
+                (rt == '以下'       and not is_within_my_no) or
                 (rt == '至'         and not (
-                    my_asst_no_pair <= his_no_pair <= my_no_pair or
+                    my_asst_no_pair <= his_no_pair and is_within_my_no or
                     '含附號全' in self.rule_tokens and his_no_pair[0] == my_no_pair[0]
                 )) or
                 (rt == '含附號'     and not  his_no_pair[0] == my_no_pair[0]) or
