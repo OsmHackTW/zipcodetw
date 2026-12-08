@@ -8,7 +8,7 @@ This file provides guidance to AI coding agents when working with code in this r
 
 ## Commands
 
-There is no `requirements.txt`, lint config, or test config. Runtime dependency is `six` (plus `unicodecsv` on Python 2 only); `Pipfile` adds `flask` (web demo) and `twine` (release).
+There is no `requirements.txt`, lint config, or test config. The package is Python 3 only (`python_requires = '>=3.13'` in `setup.py`) and has no runtime dependencies; tests need `pytest`, the web demo needs `flask`. `Pipfile` and `Pipfile.lock` are stale: they still pin `six`, `unicodecsv` and Python 3.7.
 
 ```bash
 # Build the SQLite index (required before zipcodetw.find works from source; ~2s, ~27MB)
@@ -27,14 +27,7 @@ python web/zipcodetw_server.py
 python scripts/benchmark.py
 ```
 
-### Known state of the tests
-
-The suite was written for nose (`.travis.yml` runs `nosetests` and references a nonexistent `requirements.txt`). Under current pytest on Python 3, the `Address`/`Rule` tests pass but the three `TestDirectory` tests fail for two independent reasons:
-
-1. `TestDirectory.setup` is a nose-style fixture that pytest 8+ no longer calls (needs to be `setup_method`).
-2. The fixture feeds `io.BytesIO` to `load_chp_csv`, which fails on Python 3's `csv.reader` (expects text lines).
-
-These are test-harness problems, not library bugs. `util.py` also emits `SyntaxWarning: invalid escape sequence '\d'` on modern Python because the verbose regexes are not raw strings.
+All 18 tests pass under pytest with warnings treated as errors (`python -W error -m pytest test.py -W error`). `.travis.yml` is stale: it runs `nosetests`, installs from a nonexistent `requirements.txt`, and lists Python 2.6 to 3.6.
 
 ## Architecture
 
@@ -52,12 +45,11 @@ All logic lives in `zipcodetw/util.py` as three classes; `__init__.py` just wire
 
 `find` walks from the longest non-numeric prefix of the address down to one token: at each length it tries `precise` rules first, then falls back to `gradual`. There is one special case on the first iteration for addresses whose third token is a `村`/`里`: it drops the `鄰` token and either drops the `村/里` token or strips its unit, then retries `precise`.
 
-`within_a_transaction` opens a new SQLite connection per call unless `keep_alive=True` (the default is per-call for thread safety; tests use `':memory:'` with `keep_alive=True`, which is required for an in-memory DB to survive between calls).
+`within_a_transaction` opens a new SQLite connection per call unless `keep_alive=True` (the default is per-call for thread safety; tests use `':memory:'` with `keep_alive=True`, which is required for an in-memory DB to survive between calls). A kept-alive connection stays open until `Directory.close()` is called.
 
 ### Data and packaging
 
-- Source data is `zipcodetw/2102_01.csv` (Chunghwa Post 3+3 directory, v2102.01; columns `ZIPCODE,CITY,AREA,ROAD,SCOOP`). `load_chp_csv` skips the header and treats `row[0]` as the ZIP code, `row[-1]` as the rule, and everything between as the head address.
-- The `.db` is never committed or shipped in the sdist (`MANIFEST.in` excludes it); `setup.py` overrides the `install` command to build it at install time. `setup.py` imports `zipcodetw` at module level, so `six` must already be importable to run it.
+- Source data is `zipcodetw/2102_01.csv` (Chunghwa Post 3+3 directory, v2102.01; columns `ZIPCODE,CITY,AREA,ROAD,SCOOP`). `load_chp_csv` takes an iterable of text lines (not bytes), skips the header and treats `row[0]` as the ZIP code, `row[-1]` as the rule, and everything between as the head address.
+- The `.db` is never committed or shipped in the sdist (`MANIFEST.in` excludes it); `setup.py` overrides the `build_py` command to build it when the package is built (pip installs from a wheel and never runs `install`, so hooking `install` does not work). `setup.py` imports `zipcodetw.builder` at module level, so it must be run from the repo root.
 - Updating the data means adding the new CSV, updating the two filenames in `zipcodetw/__init__.py`, and bumping `version` in `setup.py` and the changelog in `README.rst`. `scripts/dbf_tmp.py` is a one-off converter from the post office's DBF dump to CSV.
-- The code is written to run on both Python 2 and 3 (`six`, `from __future__ import unicode_literals`); keep that in mind before using py3-only syntax in the package.
 - `scripts/stat.py` is stale: it reads `_dir.tokens_rzpairs_map` / `tokens_gzipcode_map`, which belonged to the pre-v0.4 in-memory index and no longer exist.

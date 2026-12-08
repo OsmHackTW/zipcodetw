@@ -1,20 +1,22 @@
 #!/usr/bin/env python
-# -*- coding: utf-8 -*-
-from __future__ import print_function
 
 import sys
-import zipcodetw.builder
-from setuptools.command.install import install
+from pathlib import Path
 
-class zipcodetw_install(install):
+import zipcodetw.builder
+from setuptools.command.build_py import build_py
+
+class zipcodetw_build_py(build_py):
+
+    # The index is built here rather than in the install command, because pip
+    # installs from a wheel and never runs install.
 
     def run(self):
         print('Building ZIP code index ... ')
         sys.stdout.flush()
         zipcodetw.builder.build()
-        install.run(self)
+        super().run()
 
-import zipcodetw
 from setuptools import setup, find_packages
 
 setup(
@@ -22,7 +24,7 @@ setup(
     name = 'zipcodetw',
     version = '0.6.8',
     description = 'Find Taiwan ZIP code by address fuzzily.',
-    long_description = open('README.rst', encoding='UTF-8').read(),
+    long_description = Path('README.rst').read_text(encoding='utf-8'),
 
     author = 'Mosky',
     url = 'https://github.com/moskytw/zipcodetw',
@@ -36,19 +38,19 @@ setup(
         'License :: OSI Approved :: MIT License',
         'Operating System :: OS Independent',
         'Programming Language :: Python',
-        'Programming Language :: Python :: 2.6',
-        'Programming Language :: Python :: 2.7',
         'Programming Language :: Python :: 3',
-        'Programming Language :: Python :: 3.5',
-        'Programming Language :: Python :: 3.6',
+        'Programming Language :: Python :: 3 :: Only',
+        'Programming Language :: Python :: 3.13',
+        'Programming Language :: Python :: 3.14',
+        'Programming Language :: Python :: 3.15',
         'Topic :: Utilities',
         'Topic :: Software Development :: Libraries :: Python Modules',
     ],
 
     packages = find_packages(),
-    install_requires = ['six', 'unicodecsv'],
+    python_requires = '>=3.13',
     package_data = {'zipcodetw': ['*.csv', '*.db']},
 
-    cmdclass = {'install': zipcodetw_install},
+    cmdclass = {'build_py': zipcodetw_build_py},
 
 )

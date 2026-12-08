@@ -1,5 +1,4 @@
 #!/usr/bin/env python
-# -*- coding: utf-8 -*-
 
 import zipcodetw
 from flask import Flask, render_template, request, jsonify

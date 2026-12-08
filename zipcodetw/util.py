@@ -1,14 +1,13 @@
 #!/usr/bin/env python
-# -*- coding: utf-8 -*-
-from __future__ import print_function
-from __future__ import unicode_literals
 
+import csv
 import re
-import six
+import sqlite3
+from functools import wraps
 
-class Address(object):
+class Address:
 
-    TOKEN_RE = re.compile('''
+    TOKEN_RE = re.compile(r'''
         (?:
             (?P<no>\d+)
             (?P<subno>之\d+)?
@@ -28,7 +27,7 @@ class Address(object):
     NAME  = 2
     UNIT  = 3
 
-    TO_REPLACE_RE = re.compile('''
+    TO_REPLACE_RE = re.compile(r'''
         [ 　,，台~-]
         |
         [０-９]
@@ -53,7 +52,7 @@ class Address(object):
     @staticmethod
     def normalize(s):
 
-        if isinstance(s, six.binary_type):
+        if isinstance(s, bytes):
             s = s.decode('utf-8')
 
         def replace(m):
@@ -94,7 +93,7 @@ class Address(object):
         return ''.join(''.join(self.tokens[idx]) for idx in idxs)
 
     def __repr__(self):
-        return 'Address(%r)' % self.flat()
+        return f'Address({self.flat()!r})'
 
     def parse(self, idx):
         try:
@@ -109,7 +108,7 @@ class Address(object):
 
 class Rule(Address):
 
-    RULE_TOKEN_RE = re.compile('''
+    RULE_TOKEN_RE = re.compile(r'''
         及以上附號|含附號以下|含附號全|含附號
         |
         以下|以上
@@ -147,10 +146,10 @@ class Rule(Address):
 
     def __init__(self, rule_str):
         self.rule_tokens, addr_str = Rule.part(rule_str)
-        Address.__init__(self, addr_str)
+        super().__init__(addr_str)
 
     def __repr__(self):
-        return 'Rule(%r)' % (self.flat()+''.join(self.rule_tokens))
+        return f'Rule({self.flat()+"".join(self.rule_tokens)!r})'
 
     def match(self, addr):
 
@@ -198,17 +197,7 @@ class Rule(Address):
 
         return True
 
-import sqlite3
-if six.PY2:
-    try:
-        import unicodecsv as csv
-    except ImportError:
-        import csv
-else:
-    import csv
-from functools import wraps
-
-class Directory(object):
+class Directory:
 
     @staticmethod
     def get_common_part(str_a, str_b):
@@ -231,6 +220,13 @@ class Directory(object):
         self.keep_alive = keep_alive
         self.conn = None
         self.cur = None
+
+    def close(self):
+        # It only matters if keep_alive is true; the connection is closed
+        # after every call otherwise.
+        if self.conn is not None:
+            self.conn.close()
+            self.conn = None
 
     def create_tables(self):
 
@@ -318,7 +314,7 @@ class Directory(object):
 
             try:
                 retval = method(self, *args, **kargs)
-            except:
+            except BaseException:
                 self.conn.rollback()
                 raise
             else:
@@ -341,12 +337,6 @@ class Directory(object):
         next(lines_iter)
 
         for row in csv.reader(lines_iter):
-
-            # for py2 py3 compatibility
-            try:
-                row = [six.ensure_text(val) for val in row]
-            except AttributeError:
-                pass
 
             self.put(
                 ''.join(row[1:-1]),

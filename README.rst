@@ -19,24 +19,24 @@ Find ZIP code gradually:
 
     >>> import zipcodetw
     >>> zipcodetw.find('臺北市')
-    u'1'
+    '1'
     >>> zipcodetw.find('臺北市信義區')
-    u'110'
+    '110'
     >>> zipcodetw.find('臺北市信義區市府路')
-    u'110'
+    '110'
     >>> zipcodetw.find('臺北市信義區市府路1號')
-    u'11008'
+    '11008'
 
 After v0.3, you even can find ZIP code like:
 
 .. code-block:: python
 
     >>> zipcodetw.find('松山區')
-    u'105'
+    '105'
     >>> zipcodetw.find('秀山街')
-    u''
+    ''
     >>> zipcodetw.find('台北市秀山街')
-    u'10042'
+    '10042'
 
 Installation
 ------------
