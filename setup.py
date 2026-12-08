@@ -22,7 +22,7 @@ from setuptools import setup, find_packages
 setup(
 
     name = 'zipcodetw',
-    version = '0.6.8',
+    version = '0.7.0',
     description = 'Find Taiwan ZIP code by address fuzzily.',
     long_description = Path('README.rst').read_text(encoding='utf-8'),
 

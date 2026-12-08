@@ -69,6 +69,19 @@ http://www.post.gov.tw/post/internet/Download/all_list.jsp?ID=2201#dl_txt_s_A020
 Changelog
 ---------
 
+v0.7.0
+~~~~~~
+
+1. Updated to the 3+3 v2606.01 data.
+2. Dropped Python 2. It now requires Python 3.13 or later; and
+3. depends on nothing again, i.e. ``six`` and ``unicodecsv`` were removed.
+4. It now builds the ZIP code index while building the package, so the index
+   is also there when you install it by modern ``pip``.
+5. It now handles the multi-level sub-number, e.g. ``254之85之11巷``.
+6. An upper bound without sub-number now covers its sub-numbers, e.g.
+   ``484之85號`` is within ``至484號``.
+7. Added ``Directory.close`` for the ``keep_alive`` connection.
+
 v0.6.5
 ~~~~~~
 
