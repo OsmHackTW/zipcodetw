@@ -12,7 +12,7 @@ There is no `requirements.txt`, lint config, or test config. The package is Pyth
 
 ```bash
 # Build the SQLite index (required before zipcodetw.find works from source; ~2s, ~27MB)
-python -m zipcodetw.builder                      # writes zipcodetw/2102_01.db (gitignored)
+python -m zipcodetw.builder                      # writes zipcodetw/2606_01.db (gitignored)
 python -m zipcodetw.builder <csv_path> <db_path> # custom paths (positional when clime is not installed)
 
 # Tests (single file, test.py at repo root; does not need the built index)
@@ -49,7 +49,7 @@ All logic lives in `zipcodetw/util.py` as three classes; `__init__.py` just wire
 
 ### Data and packaging
 
-- Source data is `zipcodetw/2102_01.csv` (Chunghwa Post 3+3 directory, v2102.01; columns `ZIPCODE,CITY,AREA,ROAD,SCOOP`). `load_chp_csv` takes an iterable of text lines (not bytes), skips the header and treats `row[0]` as the ZIP code, `row[-1]` as the rule, and everything between as the head address.
+- Source data is `zipcodetw/2606_01.csv` (Chunghwa Post 3+3 directory, v2606.01; columns `ZIPCODE,CITY,AREA,ROAD,SCOOP`). `load_chp_csv` takes an iterable of text lines (not bytes), skips the header and treats `row[0]` as the ZIP code, `row[-1]` as the rule, and everything between as the head address.
 - The `.db` is never committed or shipped in the sdist (`MANIFEST.in` excludes it); `setup.py` overrides the `build_py` command to build it when the package is built (pip installs from a wheel and never runs `install`, so hooking `install` does not work). `setup.py` imports `zipcodetw.builder` at module level, so it must be run from the repo root.
 - Updating the data means adding the new CSV, updating the two filenames in `zipcodetw/__init__.py`, and bumping `version` in `setup.py` and the changelog in `README.rst`. `scripts/dbf_tmp.py` is a one-off converter from the post office's DBF dump to CSV.
 - `scripts/stat.py` is stale: it reads `_dir.tokens_rzpairs_map` / `tokens_gzipcode_map`, which belonged to the pre-v0.4 in-memory index and no longer exist.
