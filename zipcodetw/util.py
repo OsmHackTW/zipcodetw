@@ -153,7 +153,7 @@ class Rule(Address):
     def __repr__(self):
         return f'Rule({self.flat()+"".join(self.rule_tokens)!r})'
 
-    def match(self, addr):
+    def match(self, addr, strict=False):
 
         # except tokens reserved for rule token
 
@@ -183,7 +183,9 @@ class Rule(Address):
 
         # An upper bound without a sub-number covers all of its sub-numbers,
         # e.g., 484之85號 is within 至484號; but 25之4號 isn't within 25之3號以下.
+        # It doesn't in strict mode.
         is_within_my_no = his_no_pair <= my_no_pair or (
+            not strict and
             my_no_pair[1] == 0 and his_no_pair[0] == my_no_pair[0]
         )
 
@@ -417,9 +419,16 @@ class Directory:
                 rzpairs = self.get_rule_str_zipcode_pairs(addr.flat(3))
 
             if rzpairs:
-                for rule_str, zipcode in rzpairs:
-                    if Rule(rule_str).match(addr):
-                        return zipcode
+                rule_zipcode_pairs = [
+                    (Rule(rule_str), zipcode) for rule_str, zipcode in rzpairs
+                ]
+                # The sub-numbers of an upper bound may be claimed by another
+                # rule, e.g., 至118號 and 118之1號至172號, so the strict match
+                # goes first.
+                for strict in (True, False):
+                    for rule, zipcode in rule_zipcode_pairs:
+                        if rule.match(addr, strict=strict):
+                            return zipcode
 
             gzipcode = self.get_gradual_zipcode(addr_str)
             if gzipcode:

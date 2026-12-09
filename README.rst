@@ -79,7 +79,7 @@ v0.7.0
    is also there when you install it by modern ``pip``.
 5. It now handles the multi-level sub-number, e.g. ``254之85之11巷``.
 6. An upper bound without sub-number now covers its sub-numbers, e.g.
-   ``484之85號`` is within ``至484號``.
+   ``484之85號`` is within ``至484號``, unless another rule claims them.
 7. Added ``Directory.close`` for the ``keep_alive`` connection.
 
 v0.6.5

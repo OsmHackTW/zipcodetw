@@ -331,6 +331,20 @@ def test_rule_match_subno_within_upper_bound():
     assert     rule.match(Address('臺北市松山區八德路二段342之1號'))
     assert not rule.match(Address('臺北市松山區八德路二段342之2號'))
 
+def test_rule_match_strict():
+
+    # In strict mode, an upper bound doesn't cover its sub-numbers.
+
+    rule = Rule('南投縣竹山鎮鯉南路雙  26之  65號至 118號')
+    assert     rule.match(Address('南投縣竹山鎮鯉南路118號'), strict=True)
+    assert not rule.match(Address('南投縣竹山鎮鯉南路118之33號'), strict=True)
+    assert     rule.match(Address('南投縣竹山鎮鯉南路118之33號'))
+
+    rule = Rule('臺北市中山區一江街單  19號以下')
+    assert     rule.match(Address('臺北市中山區一江街19號'), strict=True)
+    assert not rule.match(Address('臺北市中山區一江街19之1號'), strict=True)
+    assert     rule.match(Address('臺北市中山區一江街19之1號'))
+
 from zipcodetw.util import Directory
 
 class TestDirectory:
@@ -488,5 +502,31 @@ def test_find_multi_level_subno():
         assert dir_.find('南投縣草屯鎮中正路233之85號') == '542024'
         assert dir_.find('南投縣草屯鎮中正路484之85號') == '542023'
         assert dir_.find('南投縣草屯鎮中正路484之85之11巷3弄2號') == '542023'
+    finally:
+        dir_.close()
+
+def test_find_subno_claimed_by_another_rule():
+
+    # The sub-numbers of an upper bound belong to the rule which claims them
+    # explicitly, even if it comes later.
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+557006,南投縣,竹山鎮,鯉南路,雙  26之  60號以下
+557005,南投縣,竹山鎮,鯉南路,雙  26之  65號至 118號
+557007,南投縣,竹山鎮,鯉南路,雙 118之   1號至 172號
+557011,南投縣,竹山鎮,鯉南路,雙 174號以上''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('南投縣竹山鎮鯉南路118號') == '557005'
+        assert dir_.find('南投縣竹山鎮鯉南路118之1號') == '557007'
+        assert dir_.find('南投縣竹山鎮鯉南路118之33號') == '557007'
+        assert dir_.find('南投縣竹山鎮德興里5鄰鯉南路118之33之1號') == '557007'
+        assert dir_.find('南投縣竹山鎮鯉南路120號') == '557007'
+        # no rule claims the sub-numbers of 172號
+        assert dir_.find('南投縣竹山鎮鯉南路172之1號') == '557007'
+        assert dir_.find('南投縣竹山鎮鯉南路174之1號') == '557011'
     finally:
         dir_.close()
