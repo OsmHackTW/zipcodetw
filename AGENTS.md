@@ -13,6 +13,7 @@ There is no `requirements.txt`, lint config, or test config. The package is Pyth
 ```bash
 # Build the SQLite index (required before zipcodetw.find works from source; ~2s, ~27MB)
 python -m zipcodetw.builder                      # writes zipcodetw/2606_01.db (gitignored)
+rm zipcodetw/2606_01.db                          # do this first after changing normalize/tokenize: the builder adds to an existing DB, so stale keys would survive
 python -m zipcodetw.builder <csv_path> <db_path> # custom paths (positional when clime is not installed)
 
 # Tests (single file, test.py at repo root; does not need the built index)
@@ -27,7 +28,7 @@ python web/zipcodetw_server.py
 python scripts/benchmark.py
 ```
 
-All 18 tests pass under pytest with warnings treated as errors (`python -W error -m pytest test.py -W error`). `.travis.yml` is stale: it runs `nosetests`, installs from a nonexistent `requirements.txt`, and lists Python 2.6 to 3.6.
+All tests pass under pytest with warnings treated as errors (`python -W error -m pytest test.py -W error`). `.travis.yml` is stale: it runs `nosetests`, installs from a nonexistent `requirements.txt`, and lists Python 2.6 to 3.6.
 
 ## Architecture
 
@@ -37,13 +38,14 @@ All logic lives in `zipcodetw/util.py` as three classes; `__init__.py` just wire
 - `normalize` strips whitespace/commas, maps `台`→`臺`, `-`/`~`→`之`, full-width digits to ASCII, and Chinese numerals to digits *only* when followed by a unit char (`段路街巷弄號樓`), so `八德路` is preserved but `三段` becomes `3段`.
 - `TOKEN_RE` yields 4-tuples `(no, subno, name, unit)`, indexed by the `NO/SUBNO/NAME/UNIT` constants. A token is either a named part (`('', '', '大安', '區')`) or a numbered part (`('1', '之1', '', '號')`). `flat()` joins tokens back into a string and is what gets used as the DB key.
 
-**`Rule(Address)`** — one row of Chunghwa Post's delivery-range column (e.g. `單  27號至  47號`, `連   2之   4號以上`). `Rule.part` pulls the rule keywords (`單 雙 以上 以下 至 全 含附號 附號全 …`) out into `rule_tokens` and tokenizes the remainder as an address. `match(addr)` requires the leading tokens to equal the address's tokens exactly, then evaluates each rule keyword against the address's `(no, subno)` pair at the next position.
+**`Rule(Address)`** — one row of Chunghwa Post's delivery-range column (e.g. `單  27號至  47號`, `連   2之   4號以上`). `Rule.part` pulls the rule keywords (`單 雙 以上 以下 至 全 含附號 附號全 …`) out into `rule_tokens` and tokenizes the remainder as an address. `Rule(rule_str, head_addr_str)` extracts keywords only after the head address, so road names such as `十全二路` survive; without a head (or when the rule doesn't start with it) the whole string is scanned. An upper bound with its number omitted (`7之1號至之10號`) is expanded first. `match(addr, strict=False)` requires the leading tokens (up to `get_last_pos()`) to equal the address's tokens exactly, then evaluates each rule keyword against the address's `(no, subno)` pair at the next position, ignoring that token's unit. An upper bound without a sub-number covers its sub-numbers unless `strict`. `及以上附號` covers only sub-numbers of the same number.
 
 **`Directory`** — the SQLite-backed index, with two tables:
 - `precise(addr_str, rule_str, zipcode)`: key is the flattened city+area+road; value is the full rule string to be re-parsed into a `Rule` at query time.
+  Rules of the same key are read back `order by rowid`, i.e. in CSV order, because overlapping rules are resolved by that order; don't `VACUUM` the DB or turn the table into `WITHOUT ROWID`.
 - `gradual(addr_str, zipcode)`: key is every contiguous token sub-sequence of the head address (plus the `(0, 2)` skip pair, so `台北市秀山街` works without the district); value is the *common prefix* of all ZIP codes seen for that key (`get_common_part`). This is what makes partial answers and middle-token lookups like `松山區` possible.
 
-`find` walks from the longest non-numeric prefix of the address down to one token: at each length it tries `precise` rules first, then falls back to `gradual`. There is one special case on the first iteration for addresses whose third token is a `村`/`里`: it drops the `鄰` token and either drops the `村/里` token or strips its unit, then retries `precise`.
+`find` walks from the full token length down to one token: at each length it tries `precise` rules first, then falls back to `gradual`. `start_len` is the longest prefix that doesn't end with a number; lengths above it exist for lane names that end with a number (`鼎金六巷`), and there `gradual` is used only if the key has its own `precise` rules. Rules of a key are tried in this order: more exactly-matched tokens first, bounded rules before whole-road rules (`全`, `單全`), otherwise CSV order; the whole list is tried `strict` first, then relaxed. The CSV-order and `全`-last rules were confirmed against Chunghwa Post's query system. There is one special case at `i == start_len` (computed before any mutation) for addresses whose third token is a `村`/`里`: it drops the `鄰` token and either drops the `村/里` token or strips its unit, then retries `precise`.
 
 `within_a_transaction` opens a new SQLite connection per call unless `keep_alive=True` (the default is per-call for thread safety; tests use `':memory:'` with `keep_alive=True`, which is required for an in-memory DB to survive between calls). A kept-alive connection stays open until `Directory.close()` is called.
 

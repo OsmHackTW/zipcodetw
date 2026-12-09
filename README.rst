@@ -80,7 +80,18 @@ v0.7.0
 5. It now handles the multi-level sub-number, e.g. ``254之85之11巷``.
 6. An upper bound without sub-number now covers its sub-numbers, e.g.
    ``484之85號`` is within ``至484號``, unless another rule claims them.
-7. Added ``Directory.close`` for the ``keep_alive`` connection.
+7. It now handles the upper bound which omits its number, e.g.
+   ``7之1號至之10號``.
+8. It no longer takes the characters in a road name as the rule keywords,
+   e.g. ``十全二路`` and ``大連二街``.
+9. It now finds the lane whose name ends with a number, e.g. ``鼎金六巷``.
+10. ``及以上附號`` now only covers the sub-numbers of the same number, e.g.
+    ``29號`` isn't within ``27之13號及以上附號``.
+11. The overlapped rules are now matched in the order of the CSV, and the
+    rule for the whole road, e.g. ``單全``, is the last resort.
+12. ``二一街`` is now ``21街`` rather than ``11街``, so it doesn't collide
+    with ``十一街`` anymore.
+13. Added ``Directory.close`` for the ``keep_alive`` connection.
 
 v0.6.5
 ~~~~~~

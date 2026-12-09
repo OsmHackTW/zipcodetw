@@ -68,7 +68,8 @@ class Address:
             if found[0] in Address.CHINESE_NUMERALS_SET:
                 len_found = len(found)
                 if len_found == 2:
-                    return '1'+Address.TO_REPLACE_MAP[found[1]]
+                    # 十一 is 11, but 二一 is 21
+                    return Address.TO_REPLACE_MAP.get(found[0], '1')+Address.TO_REPLACE_MAP[found[1]]
                 if len_found == 3:
                     return Address.TO_REPLACE_MAP[found[0]]+Address.TO_REPLACE_MAP[found[2]]
 
@@ -120,10 +121,23 @@ class Rule(Address):
         [連至單雙全](?=[\d全]|$)
     ''', re.X)
 
+    OMITTED_NO_RE = re.compile(r'(\d+)(之\d+號至)(?=之\d+號)')
+
     @staticmethod
-    def part(rule_str):
+    def part(rule_str, head_addr_str=''):
 
         rule_str = Address.normalize(rule_str)
+
+        # The head address is kept as is; it may contain the characters which
+        # look like the rule tokens, e.g., 十全二路.
+        head_addr_str = Address.normalize(head_addr_str)
+        if rule_str.startswith(head_addr_str):
+            rule_str = rule_str[len(head_addr_str):]
+        else:
+            head_addr_str = ''
+
+        # the number of the upper bound may be omitted, e.g., 7之1號至之10號
+        rule_str = Rule.OMITTED_NO_RE.sub(r'\1\2\1', rule_str)
 
         rule_tokens = set()
 
@@ -144,22 +158,31 @@ class Rule(Address):
 
         addr_str = Rule.RULE_TOKEN_RE.sub(extract, rule_str)
 
-        return (rule_tokens, addr_str)
+        return (rule_tokens, head_addr_str+addr_str)
 
-    def __init__(self, rule_str):
-        self.rule_tokens, addr_str = Rule.part(rule_str)
+    def __init__(self, rule_str, head_addr_str=''):
+        self.rule_tokens, addr_str = Rule.part(rule_str, head_addr_str)
         super().__init__(addr_str)
 
     def __repr__(self):
         return f'Rule({self.flat()+"".join(self.rule_tokens)!r})'
 
-    def match(self, addr, strict=False):
+    def get_last_pos(self):
 
         # except tokens reserved for rule token
 
         my_last_pos = len(self.tokens)-1
         my_last_pos -= bool(self.rule_tokens) and '全' not in self.rule_tokens
         my_last_pos -= '至' in self.rule_tokens
+
+        return my_last_pos
+
+    def has_bound(self):
+        return self.get_last_pos() < len(self.tokens)-1
+
+    def match(self, addr, strict=False):
+
+        my_last_pos = self.get_last_pos()
 
         # tokens must be matched exactly
 
@@ -201,7 +224,7 @@ class Rule(Address):
                 )) or
                 (rt == '含附號'     and not  his_no_pair[0] == my_no_pair[0]) or
                 (rt == '附號全'     and not (his_no_pair[0] == my_no_pair[0] and his_no_pair[1] > 0)) or
-                (rt == '及以上附號' and not  his_no_pair >= my_no_pair) or
+                (rt == '及以上附號' and not (his_no_pair[0] == my_no_pair[0] and his_no_pair[1] >= my_no_pair[1])) or
                 (rt == '含附號以下' and not (his_no_pair <= my_no_pair  or his_no_pair[0] == my_no_pair[0]))
             ):
                 return False
@@ -358,9 +381,11 @@ class Directory:
     def get_rule_str_zipcode_pairs(self, addr_str):
 
         self.cur.execute('''
-            select rule_str, zipcode
-            from   precise
-            where  addr_str = ?;
+            select   rule_str, zipcode
+            from     precise
+            where    addr_str = ?
+            -- The rules may overlap; keep them in the order of the CSV.
+            order by rowid;
         ''', (addr_str,))
 
         return self.cur.fetchall()
@@ -382,16 +407,19 @@ class Directory:
         addr = Address(addr_str)
         len_addr_tokens = len(addr.tokens)
 
-        # avoid unnecessary iteration
+        # find the longest head address which doesn't end with a number
         start_len = len_addr_tokens
         while start_len >= 0:
             if addr.parse(start_len-1) == (0, 0):
                 break
             start_len -= 1
 
-        for i in range(start_len, 0, -1):
+        # The tokens after start_len are numbers, but they may still be a part
+        # of the head address, e.g., 鼎金六巷.
+        for i in range(len_addr_tokens, 0, -1):
 
             addr_str = addr.flat(i)
+            head_addr_str = addr_str
 
             rzpairs = self.get_rule_str_zipcode_pairs(addr_str)
 
@@ -416,12 +444,22 @@ class Directory:
                     # delete insignificant token (whose unit is 村 or 里)
                     del addr.tokens[2]
 
-                rzpairs = self.get_rule_str_zipcode_pairs(addr.flat(3))
+                head_addr_str = addr.flat(3)
+                rzpairs = self.get_rule_str_zipcode_pairs(head_addr_str)
 
             if rzpairs:
                 rule_zipcode_pairs = [
-                    (Rule(rule_str), zipcode) for rule_str, zipcode in rzpairs
+                    (Rule(rule_str, head_addr_str), zipcode)
+                    for rule_str, zipcode in rzpairs
                 ]
+                # The rule which matches more tokens exactly goes first, e.g.,
+                # 150之41巷全 is more specific than 150之41號至150之58號; and
+                # the rule without a bound, e.g., 單全, goes after the rules
+                # with a bound. Otherwise the order of the CSV is kept.
+                rule_zipcode_pairs.sort(key=lambda pair: (
+                    -pair[0].get_last_pos(),
+                    not pair[0].has_bound(),
+                ))
                 # The sub-numbers of an upper bound may be claimed by another
                 # rule, e.g., 至118號 and 118之1號至172號, so the strict match
                 # goes first.
@@ -429,6 +467,12 @@ class Directory:
                     for rule, zipcode in rule_zipcode_pairs:
                         if rule.match(addr, strict=strict):
                             return zipcode
+
+            # A head address ends with a number, e.g., 鼎金六巷, is trusted
+            # only if it has its own rules; 中山東路一段276巷 may just be
+            # a part of 中山東路一段276巷中興二村.
+            if i > start_len and not rzpairs:
+                continue
 
             gzipcode = self.get_gradual_zipcode(addr_str)
             if gzipcode:

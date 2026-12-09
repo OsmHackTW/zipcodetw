@@ -180,7 +180,7 @@ def test_rule_match():
     assert     Rule('臺北市大安區市府路5號含附號').match(addr)
     assert not Rule('臺北市大安區市府路5附號全').match(addr)
     assert     Rule('臺北市大安區市府路5號含附號以下').match(addr)
-    assert     Rule('臺北市大安區市府路4號及以上附號').match(addr)
+    assert not Rule('臺北市大安區市府路4號及以上附號').match(addr)
     assert not Rule('臺北市大安區市府路4號含附號以下').match(addr)
 
     # 單雙 x 以上, 至, 以下
@@ -289,10 +289,12 @@ def test_rule_match_subno():
     assert not rule.match(Address('臺中市西屯區西屯路3段西平南巷2號'))
     assert not rule.match(Address('臺中市西屯區西屯路3段西平南巷2-2號'))
     assert     rule.match(Address('臺中市西屯區西屯路3段西平南巷2-3號'))
-    assert     rule.match(Address('臺中市西屯區西屯路3段西平南巷3號'))
-    assert     rule.match(Address('臺中市西屯區西屯路3段西平南巷3-1號'))
-    assert     rule.match(Address('臺中市西屯區西屯路3段西平南巷4號'))
-    assert     rule.match(Address('臺中市西屯區西屯路3段西平南巷4-1號'))
+    assert     rule.match(Address('臺中市西屯區西屯路3段西平南巷2-4號'))
+    # 及以上附號 only covers the sub-numbers of the same number
+    assert not rule.match(Address('臺中市西屯區西屯路3段西平南巷3號'))
+    assert not rule.match(Address('臺中市西屯區西屯路3段西平南巷3-1號'))
+    assert not rule.match(Address('臺中市西屯區西屯路3段西平南巷4號'))
+    assert not rule.match(Address('臺中市西屯區西屯路3段西平南巷4-1號'))
 
 def test_rule_match_multi_level_subno():
 
@@ -528,5 +530,246 @@ def test_find_subno_claimed_by_another_rule():
         # no rule claims the sub-numbers of 172號
         assert dir_.find('南投縣竹山鎮鯉南路172之1號') == '557007'
         assert dir_.find('南投縣竹山鎮鯉南路174之1號') == '557011'
+    finally:
+        dir_.close()
+
+def test_rule_match_omitted_upper_bound_no():
+
+    # The number of the upper bound is omitted, e.g., 7之1號至之10號 means
+    # 7之1號至7之10號.
+
+    rule = Rule('南投縣集集鎮玉映巷7之   1號至之  10號')
+    assert rule.rule_tokens == set(['至'])
+    assert rule.tokens[-2:] == [('7', '之1', '', '號'), ('7', '之10', '', '號')]
+
+    assert not rule.match(Address('南投縣集集鎮玉映巷7號'))
+    assert     rule.match(Address('南投縣集集鎮玉映巷7之1號'))
+    assert     rule.match(Address('南投縣集集鎮玉映巷7之3號'), strict=True)
+    assert     rule.match(Address('南投縣集集鎮玉映巷7之10號'))
+    assert not rule.match(Address('南投縣集集鎮玉映巷7之11號'))
+    assert not rule.match(Address('南投縣集集鎮玉映巷9之3號'))
+
+def test_find_omitted_upper_bound_no():
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+552001,南投縣,集集鎮,玉映巷,單   7號以下
+552004,南投縣,集集鎮,玉映巷,7之   1號至之  10號
+552001,南投縣,集集鎮,玉映巷,單   9號至  29號
+552001,南投縣,集集鎮,玉映巷,雙  10號以下''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('南投縣集集鎮玉映巷7號') == '552001'
+        assert dir_.find('南投縣集集鎮玉映里7鄰玉映巷7之3號') == '552004'
+        assert dir_.find('南投縣集集鎮玉映巷7之10號') == '552004'
+        # no rule claims the sub-numbers after 7之10號
+        assert dir_.find('南投縣集集鎮玉映巷7之11號') == '552001'
+    finally:
+        dir_.close()
+
+def test_rule_init_rule_token_in_head():
+
+    # The 全 of 十全二路 isn't a rule token if the head address is given.
+
+    rule = Rule('高雄市,三民區,十全二路,雙 188號以上', '高雄市,三民區,十全二路')
+    assert rule.rule_tokens == set(['雙', '以上'])
+    assert rule.tokens == [('', '', '高雄', '市'), ('', '', '三民', '區'), ('', '', '十全2', '路'), ('188', '', '', '號')]
+
+    rule = Rule('桃園市,桃園區,大連二街,連 100號以上', '桃園市,桃園區,大連二街')
+    assert rule.rule_tokens == set(['以上'])
+    assert rule.tokens == [('', '', '桃園', '市'), ('', '', '桃園', '區'), ('', '', '大連2', '街'), ('100', '', '', '號')]
+
+    rule = Rule('臺北市,北投區,雙全街,全', '臺北市,北投區,雙全街')
+    assert rule.rule_tokens == set(['全'])
+    assert rule.tokens == [('', '', '臺北', '市'), ('', '', '北投', '區'), ('', '', '雙全', '街')]
+
+    # the head address which isn't the head is ignored
+    rule = Rule('臺北市,中正區,三元街,單全', '臺北市,大安區')
+    assert rule.rule_tokens == set(['單', '全'])
+    assert rule.tokens == [('', '', '臺北', '市'), ('', '', '中正', '區'), ('', '', '三元', '街')]
+
+def test_find_rule_token_in_head():
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+807335,高雄市,三民區,十全二路,單 317號至 331號
+807337,高雄市,三民區,十全二路,318之   2號至之   7號
+807043,高雄市,三民區,十全二路,雙 188號以上
+807378,高雄市,三民區,十全三路,全
+112025,臺北市,北投區,雙全街,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('高雄市三民區十全二路319號') == '807335'
+        assert dir_.find('高雄市三民區十全二路318之2號') == '807337'
+        assert dir_.find('高雄市三民區十全二路200號') == '807043'
+        assert dir_.find('高雄市三民區十全三路1號') == '807378'
+        assert dir_.find('臺北市北投區雙全街1號') == '112025'
+    finally:
+        dir_.close()
+
+def test_find_more_specific_rule_first():
+
+    # 150之41巷 is a lane, not the number 150之41號; the rule which matches
+    # the lane exactly wins.
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+407001,臺中市,西屯區,西屯路三段,150之  31號至之  40號
+407001,臺中市,西屯區,西屯路三段,150之  41號至之  58號
+407007,臺中市,西屯區,西屯路三段,150之 41巷全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('臺中市西屯區西屯路三段150之41巷1號') == '407007'
+        assert dir_.find('臺中市西屯區西屯路三段150之41號') == '407001'
+        assert dir_.find('臺中市西屯區西屯路三段150之58號') == '407001'
+    finally:
+        dir_.close()
+
+def test_find_numbered_lane_name():
+
+    # 鼎金六巷 is the name of a lane, not the 6巷 of 鼎金.
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+807077,高雄市,三民區,鼎金一巷,15之   1號至之   5號
+807076,高雄市,三民區,鼎金六巷,6號
+807078,高雄市,三民區,鼎金六巷,8之   1號至之   2號
+407002,臺中市,西屯區,西屯路三段宏福一巷,2之   5號至之   6號
+407001,臺中市,西屯區,西屯路三段,150之  31號至之  40號''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('高雄市三民區鼎金六巷6號') == '807076'
+        assert dir_.find('高雄市三民區鼎金六巷8之1號') == '807078'
+        assert dir_.find('高雄市三民區鼎金6巷8之2號') == '807078'
+        assert dir_.find('高雄市三民區鼎金一巷15之3號') == '807077'
+        assert dir_.find('臺中市西屯區西屯路三段宏福一巷2之5號') == '407002'
+        # no rule matches, but the lane is known
+        assert dir_.find('高雄市三民區鼎金六巷99號') == '80707'
+        assert dir_.find('高雄市三民區鼎金二巷1號') == '80707'
+        assert dir_.find('臺中市西屯區西屯路三段150之31號') == '407001'
+    finally:
+        dir_.close()
+
+def test_find_numbered_lane_of_longer_head():
+
+    # 276巷 is only a part of another head address here; it must not hide
+    # the rules of the road.
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+320042,桃園市,中壢區,中山東路一段,276巷全
+320041,桃園市,中壢區,中山東路一段,雙 300號以上
+320043,桃園市,中壢區,中山東路一段２７６巷中興二村,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('桃園市中壢區中山東路一段276巷1號') == '320042'
+        assert dir_.find('桃園市中壢區中山東路一段276巷中興二村1號') == '320043'
+        assert dir_.find('桃園市中壢區中山東路一段300號') == '320041'
+    finally:
+        dir_.close()
+
+def test_find_and_above_subno():
+
+    # 27之13號及以上附號 means 27之13號, 27之14號, ..., but not 29號.
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+833513,高雄市,鳥松區,大埤路,27之  13號及以上附號
+833511,高雄市,鳥松區,大埤路,29之  11號至之 272號
+833512,高雄市,鳥松區,大埤路,29之 273號及以上附號
+833402,高雄市,鳥松區,大埤路,123之   6號''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('高雄市鳥松區大埤路27之13號') == '833513'
+        assert dir_.find('高雄市鳥松區大埤路27之99號') == '833513'
+        assert dir_.find('高雄市鳥松區大埤路29之11號') == '833511'
+        assert dir_.find('高雄市鳥松區大埤路29之272號') == '833511'
+        assert dir_.find('高雄市鳥松區大埤路29之273號') == '833512'
+        assert dir_.find('高雄市鳥松區大埤路29之999號') == '833512'
+        assert dir_.find('高雄市鳥松區大埤路123之6號') == '833402'
+        # no rule claims them
+        assert dir_.find('高雄市鳥松區大埤路27之12號') == '833'
+        assert dir_.find('高雄市鳥松區大埤路28號') == '833'
+    finally:
+        dir_.close()
+
+def test_find_overlapped_rules():
+
+    # The rules may overlap; the one comes first in the CSV wins, but the rule
+    # for the whole road (全) is the last resort. These were confirmed with the
+    # query system of Chunghwa Post.
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+403252,臺中市,西區,五權路,2之 106號至之 107號
+403010,臺中市,西區,五權路,2之  31號至之 174號
+106620,臺北市,大安區,和平東路二段,雙  38號至  42之   1號
+106026,臺北市,大安區,和平東路二段,雙  42號以下
+241619,新北市,三重區,六張街,單  85號至 101號
+241045,新北市,三重區,六張街,單  83號以下
+241032,新北市,三重區,六張街,單  87號至 125號
+220313,新北市,板橋區,民生路三段,單 315號至 323號
+220010,新北市,板橋區,民生路三段,單全
+220008,新北市,板橋區,民生路三段,單 313號以下
+220008,新北市,板橋區,民生路三段,單 325號以上''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('臺中市西區五權路2之106號') == '403252'
+        assert dir_.find('臺中市西區五權路2之105號') == '403010'
+        assert dir_.find('臺北市大安區和平東路二段42號') == '106620'
+        assert dir_.find('臺北市大安區和平東路二段36號') == '106026'
+        assert dir_.find('新北市三重區六張街87號') == '241619'
+        assert dir_.find('新北市三重區六張街103號') == '241032'
+        assert dir_.find('新北市板橋區民生路三段1號') == '220008'
+        assert dir_.find('新北市板橋區民生路三段313號') == '220008'
+        assert dir_.find('新北市板橋區民生路三段315號') == '220313'
+        assert dir_.find('新北市板橋區民生路三段313之1號') == '220010'
+    finally:
+        dir_.close()
+
+def test_address_normalize_positional_numerals():
+
+    # 二一 is 21, not 十一
+
+    assert Address.normalize('文二一街') == '文21街'
+    assert Address.normalize('文三一街') == '文31街'
+    assert Address.normalize('文七三街') == '文73街'
+    assert Address.normalize('大源十一街') == '大源11街'
+    assert Address.normalize('大源二一街') == '大源21街'
+    assert Address.normalize('大源二十一街') == '大源21街'
+
+def test_find_positional_numerals():
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+333010,桃園市,龜山區,文二一街,全
+333011,桃園市,龜山區,文三一街,全
+333006,桃園市,龜山區,文七一街,全
+411017,臺中市,太平區,大源十一街,全
+411018,臺中市,太平區,大源三一街,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('桃園市龜山區文二一街1號') == '333010'
+        assert dir_.find('桃園市龜山區文三一街1號') == '333011'
+        assert dir_.find('桃園市龜山區文七一街1號') == '333006'
+        assert dir_.find('桃園市龜山區文71街1號') == '333006'
+        assert dir_.find('臺中市太平區大源十一街1號') == '411017'
+        assert dir_.find('臺中市太平區大源三一街1號') == '411018'
     finally:
         dir_.close()
