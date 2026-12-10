@@ -773,3 +773,136 @@ def test_find_positional_numerals():
         assert dir_.find('臺中市太平區大源三一街1號') == '411018'
     finally:
         dir_.close()
+
+def test_find_neighborhood_before_village_road():
+
+    # The 鄰 is never a part of the head address, but the 村 or 里 may be,
+    # e.g., 通南里中山路.
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+357004,苗栗縣,通霄鎮,通南里中山路,全
+357007,苗栗縣,通霄鎮,五南里中山路,全
+357006,苗栗縣,通霄鎮,中正路,單 179號以下
+357003,苗栗縣,通霄鎮,中正路,單 181號以上
+435059,臺中市,梧棲區,梧棲路德鄰巷,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('苗栗縣通霄鎮通南里中山路100號') == '357004'
+        assert dir_.find('苗栗縣通霄鎮通南里5鄰中山路100號') == '357004'
+        assert dir_.find('苗栗縣通霄鎮通南里五鄰中山路100號') == '357004'
+        assert dir_.find('苗栗縣通霄鎮通南里20鄰中山路21巷72號') == '357004'
+        assert dir_.find('苗栗縣通霄鎮五南里3鄰中山路1號') == '357007'
+        # the 里 isn't a part of the head address here
+        assert dir_.find('苗栗縣通霄鎮通東里8鄰中正路181號') == '357003'
+        assert dir_.find('苗栗縣通霄鎮8鄰中正路179號') == '357006'
+        # it isn't a 鄰
+        assert dir_.find('臺中市梧棲區梧棲路德鄰巷1號') == '435059'
+    finally:
+        dir_.close()
+
+def test_find_village_before_numbered_lane_name():
+
+    # 東一巷 is the name of a lane; the 里 and 鄰 before it are insignificant.
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+544002,南投縣,國姓鄉,東一巷,全
+544102,南投縣,國姓鄉,東二巷,連  13號以下
+544003,南投縣,國姓鄉,中正路一段,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('南投縣國姓鄉東一巷1號') == '544002'
+        assert dir_.find('南投縣國姓鄉石門村東一巷1號') == '544002'
+        assert dir_.find('南投縣國姓鄉石門村5鄰東一巷1號') == '544002'
+        assert dir_.find('南投縣國姓鄉石門村5鄰東二巷13號') == '544102'
+        assert dir_.find('南投縣國姓鄉石門村5鄰中正路一段7號') == '544003'
+    finally:
+        dir_.close()
+
+from zipcodetw.util import load_variants_csv, _variants_csv_path
+
+def test_load_variants_csv():
+
+    variant_standard_map = load_variants_csv(io.StringIO('''variant,standard,note
+台,臺,台北市
+脚,腳
+
+槺榔,康榔,後龍鎮槺榔二街
+'''))
+    assert variant_standard_map == {'台': '臺', '脚': '腳', '槺榔': '康榔'}
+
+    assert load_variants_csv(io.StringIO('variant,standard,note\n')) == {}
+
+    for bad_csv in [
+        # no header
+        '',
+        '台,臺,台北市\n',
+        # reserved by the normalization
+        'variant,standard,note\n-,至\n',
+        'variant,standard,note\n一,壹\n',
+        'variant,standard,note\n１,壹\n',
+        'variant,standard,note\n二街,貳街\n',
+        'variant,standard,note\n台\n',
+        'variant,standard,note\n台,\n',
+        'variant,standard,note\n,臺\n',
+        'variant,standard,note\n臺,臺\n',
+        'variant,standard,note\n台,臺,台北市,extra\n',
+        # duplicate
+        'variant,standard,note\n台,臺\n台,颱\n',
+        # the standard is a variant, too
+        'variant,standard,note\n台,臺\n臺,台\n',
+        'variant,standard,note\n舘,館\n館前,舘前\n',
+    ]:
+        try:
+            load_variants_csv(io.StringIO(bad_csv))
+        except ValueError:
+            pass
+        else:
+            assert False, bad_csv
+
+def test_variants_csv():
+
+    # the file shipped with the package
+
+    with open(_variants_csv_path, encoding='utf-8', newline='') as f:
+        variant_standard_map = load_variants_csv(f)
+
+    assert variant_standard_map['台'] == '臺'
+    for variant, standard in variant_standard_map.items():
+        assert Address.normalize(variant) == standard
+
+def test_find_variants():
+
+    # the variants found in the addresses of Miaoli
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+350006,苗栗縣,竹南鎮,鹽館前,全
+351008,苗栗縣,頭份市,雞心壩,全
+356010,苗栗縣,後龍鎮,公司寮,全
+356007,苗栗縣,後龍鎮,松仔腳,全
+358009,苗栗縣,苑裡鎮,上館,連 123號以下
+358010,苗栗縣,苑裡鎮,上館,連 124號至 167號
+360005,苗栗縣,苗栗市,文峰街,連  83號以下
+360015,苗栗縣,苗栗市,文峰街,連  85號以上
+367001,苗栗縣,三義鄉,雙連潭,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('苗栗縣竹南鎮開元里1鄰塩舘前1號') == '350006'
+        assert dir_.find('苗栗縣頭份市新華里7鄰鷄心壩7號') == '351008'
+        assert dir_.find('苗栗縣後龍鎮龍津里7鄰公司竂79號') == '356010'
+        assert dir_.find('苗栗縣後龍鎮龍坑里10鄰松仔脚95之9號') == '356007'
+        assert dir_.find('苗栗縣苑裡鎮上舘里7鄰上舘132號') == '358010'
+        assert dir_.find('苗栗縣苗栗市北苗里40鄰文峯街62號六樓之2') == '360005'
+        assert dir_.find('苗栗縣三義鄉双潭村6鄰双連潭86之6號') == '367001'
+        # the standard forms still work
+        assert dir_.find('苗栗縣後龍鎮松仔腳95之9號') == '356007'
+    finally:
+        dir_.close()

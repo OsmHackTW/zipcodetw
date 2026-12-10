@@ -91,7 +91,11 @@ v0.7.0
     rule for the whole road, e.g. ``單全``, is the last resort.
 12. ``二一街`` is now ``21街`` rather than ``11街``, so it doesn't collide
     with ``十一街`` anymore.
-13. Added ``Directory.close`` for the ``keep_alive`` connection.
+13. It now ignores the 鄰 but keeps the 村 or 里 which may be a part of the
+    road name, e.g. ``通南里5鄰中山路`` is found as ``通南里中山路``.
+14. The variant characters are now maintained in ``zipcodetw/variants.csv``,
+    and 脚, 舘, 双, 峯, 塩, 鷄 and 竂 were added.
+15. Added ``Directory.close`` for the ``keep_alive`` connection.
 
 v0.6.5
 ~~~~~~

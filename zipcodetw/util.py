@@ -4,6 +4,51 @@ import csv
 import re
 import sqlite3
 from functools import wraps
+from os.path import dirname, join
+
+_variants_csv_path = join(dirname(__file__), 'variants.csv')
+
+# the chars the normalization handles by itself; a variant can't have them
+_VARIANT_RESERVED_CHARS = ' 　,，~-０１２３４５６７８９一二三四五六七八九十'
+
+def load_variants_csv(variants_csv_lines):
+    '''Load the variant-to-standard map, e.g., 台 to 臺, from the lines of
+    a CSV whose columns are ``variant``, ``standard`` and an optional
+    ``note``.'''
+
+    rows_iter = csv.reader(variants_csv_lines)
+
+    header = next(rows_iter, None)
+    if header is None or header[:2] != ['variant', 'standard']:
+        raise ValueError(f'line 1: bad variant header: {header!r}')
+
+    variant_standard_map = {}
+    for line_no, row in enumerate(rows_iter, 2):
+
+        if not row:
+            continue
+
+        if len(row) not in (2, 3) or not row[0] or not row[1] or row[0] == row[1]:
+            raise ValueError(f'line {line_no}: bad variant row: {row!r}')
+
+        variant, standard = row[:2]
+        if any(c in _VARIANT_RESERVED_CHARS for c in variant):
+            raise ValueError(f'line {line_no}: reserved char in variant: {variant!r}')
+
+        if variant in variant_standard_map:
+            raise ValueError(f'line {line_no}: duplicate variant: {variant!r}')
+
+        variant_standard_map[variant] = standard
+
+    # a standard form must not be replaced again
+    for variant, standard in variant_standard_map.items():
+        if any(v in standard for v in variant_standard_map):
+            raise ValueError(f'the standard of {variant!r} has a variant: {standard!r}')
+
+    return variant_standard_map
+
+with open(_variants_csv_path, encoding='utf-8-sig', newline='') as _variants_csv_f:
+    _variant_standard_map = load_variants_csv(_variants_csv_f)
 
 class Address:
 
@@ -29,8 +74,16 @@ class Address:
     NAME  = 2
     UNIT  = 3
 
-    TO_REPLACE_RE = re.compile(r'''
-        [ 　,，台~-]
+    # the longer variant goes first
+    VARIANT_RE_STR = '|'.join(
+        re.escape(variant)
+        for variant in sorted(_variant_standard_map, key=len, reverse=True)
+    # it matches nothing if there is no variant
+    ) or '(?!)'
+
+    TO_REPLACE_RE = re.compile(VARIANT_RE_STR+r'''
+        |
+        [ 　,，~-]
         |
         [０-９]
         |
@@ -42,7 +95,8 @@ class Address:
 
     # the strs matched but not in here will be removed
     TO_REPLACE_MAP = {
-        '-': '之', '~': '之', '台': '臺',
+        **_variant_standard_map,
+        '-': '之', '~': '之',
         '１': '1', '２': '2', '３': '3', '４': '4', '５': '5',
         '６': '6', '７': '7', '８': '8', '９': '9', '０': '0',
         '一': '1', '二': '2', '三': '3', '四': '4', '五': '5',
@@ -401,10 +455,23 @@ class Directory:
         row = self.cur.fetchone()
         return row and row[0] or None
 
+    NEIGHBORHOOD_NO_RE = re.compile(r'[\d一二三四五六七八九十]+')
+
     @within_a_transaction
     def find(self, addr_str):
 
         addr = Address(addr_str)
+
+        # The 鄰 is never a part of the head address, but the 村 or 里 may be,
+        # e.g., 通南里中山路.
+        addr.tokens = [
+            token for token in addr.tokens
+            if not (
+                token[Address.UNIT] == '鄰' and
+                Directory.NEIGHBORHOOD_NO_RE.fullmatch(token[Address.NAME])
+            )
+        ]
+
         len_addr_tokens = len(addr.tokens)
 
         # find the longest head address which doesn't end with a number
@@ -432,11 +499,6 @@ class Directory:
                 not rzpairs
             ):
 
-                if addr.tokens[3][Address.UNIT] == '鄰':
-                    # delete the insignificant token (whose unit is 鄰)
-                    del addr.tokens[3]
-                    len_addr_tokens -= 1
-
                 if len_addr_tokens >= 4 and addr.tokens[3][Address.UNIT] == '號':
                     # empty the redundant unit in the token
                     addr.tokens[2] = ('', '', addr.tokens[2][Address.NAME], '')
@@ -444,8 +506,12 @@ class Directory:
                     # delete insignificant token (whose unit is 村 or 里)
                     del addr.tokens[2]
 
-                head_addr_str = addr.flat(3)
-                rzpairs = self.get_rule_str_zipcode_pairs(head_addr_str)
+                # the longest head address goes first, e.g., 東一巷
+                for j in range(len(addr.tokens), 2, -1):
+                    head_addr_str = addr.flat(j)
+                    rzpairs = self.get_rule_str_zipcode_pairs(head_addr_str)
+                    if rzpairs:
+                        break
 
             if rzpairs:
                 rule_zipcode_pairs = [
