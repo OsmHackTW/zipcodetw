@@ -294,6 +294,37 @@ class Rule(Address):
 
         return True
 
+    # the ranks of a match; the lower one goes first
+    CLAIMS_SUBNO, MATCHED, WITHIN_UPPER_BOUND = range(3)
+
+    def match_rank(self, addr):
+
+        if not self.match(addr):
+            return None
+
+        # An upper bound without a sub-number covers its sub-numbers. The one
+        # of a range is an ordinary match, so the order of the CSV decides,
+        # e.g., 106之1號 is within 100號至106號, not 106號至116號 which comes
+        # later; but the one of 以下 is the last resort, e.g., 313之1號 is
+        # within 單全, not 單313號以下.
+        if not self.match(addr, strict=True):
+            if '至' in self.rule_tokens:
+                return Rule.MATCHED
+            return Rule.WITHIN_UPPER_BOUND
+
+        # The rule which names the sub-numbers of the number goes first, even
+        # if it comes later, e.g., 118之1號 is within 118之1號至172號, not
+        # 26之65號至118號.
+        his_no_pair = addr.parse(self.get_last_pos()+1)
+        names_subno = any('附號' in rt for rt in self.rule_tokens)
+        if his_no_pair[1] and any(
+            my_no_pair[0] == his_no_pair[0] and (my_no_pair[1] or names_subno)
+            for my_no_pair in (self.parse(-1), self.parse(-2))
+        ):
+            return Rule.CLAIMS_SUBNO
+
+        return Rule.MATCHED
+
 class Directory:
 
     @staticmethod
@@ -523,25 +554,26 @@ class Directory:
                         break
 
             if rzpairs:
-                rule_zipcode_pairs = [
-                    (Rule(rule_str, head_addr_str), zipcode)
-                    for rule_str, zipcode in rzpairs
-                ]
-                # The rule which matches more tokens exactly goes first, e.g.,
-                # 150之41巷全 is more specific than 150之41號至150之58號; and
-                # the rule without a bound, e.g., 單全, goes after the rules
-                # with a bound. Otherwise the order of the CSV is kept.
-                rule_zipcode_pairs.sort(key=lambda pair: (
-                    -pair[0].get_last_pos(),
-                    not pair[0].has_bound(),
-                ))
-                # The sub-numbers of an upper bound may be claimed by another
-                # rule, e.g., 至118號 and 118之1號至172號, so the strict match
-                # goes first.
-                for strict in (True, False):
-                    for rule, zipcode in rule_zipcode_pairs:
-                        if rule.match(addr, strict=strict):
-                            return zipcode
+                ranked_zipcodes = []
+                for rule_str, zipcode in rzpairs:
+                    rule = Rule(rule_str, head_addr_str)
+                    rank = rule.match_rank(addr)
+                    if rank is not None:
+                        ranked_zipcodes.append(((
+                            rank == Rule.WITHIN_UPPER_BOUND,
+                            -rule.get_last_pos(),
+                            rank,
+                            not rule.has_bound(),
+                        ), zipcode))
+                # A sub-number within 以下 only is the last resort. Otherwise
+                # the rule which matches more tokens exactly goes first, e.g.,
+                # 150之41巷全 is more specific than 150之41號至150之58號; then
+                # the rule which names the sub-number; and the rule without a
+                # bound, e.g., 單全, goes after the rules with a bound.
+                # Otherwise the order of the CSV is kept, which min() keeps
+                # for equal keys.
+                if ranked_zipcodes:
+                    return min(ranked_zipcodes, key=lambda pair: pair[0])[1]
 
             # A head address ends with a number, e.g., 鼎金六巷, is trusted
             # only if it has its own rules; 中山東路一段276巷 may just be

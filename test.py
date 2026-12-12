@@ -967,3 +967,51 @@ def test_find_temporary_no_and_subno_after_no():
         assert dir_.find('臺北市中正區測試路臨4號') == '100003'
     finally:
         dir_.close()
+
+def test_find_subno_within_upper_bound():
+
+    # The upper bound of a range covers its sub-numbers as an ordinary match,
+    # so the order of the CSV decides between it and another range, and the
+    # rule for the whole road (全) still goes last. The results are confirmed
+    # against Chunghwa Post's query system.
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+241776,新北市,三重區,集仁街,雙 158號至 160號
+241074,新北市,三重區,集仁街,全
+106641,臺北市,大安區,光復南路,雙 630號至 660號
+106048,臺北市,大安區,光復南路,雙 600號以上
+807495,高雄市,三民區,陽明路,雙 298號至 302號
+807035,高雄市,三民區,陽明路,雙 298號以上
+104489,臺北市,中山區,長春路,雙 100號至 106號
+104089,臺北市,中山區,長春路,雙 106號至 116號
+105404,臺北市,松山區,八德路二段,雙 424號至 426號
+105040,臺北市,松山區,八德路二段,雙 426號以上
+110408,臺北市,信義區,基隆路一段,雙 176號至 178號
+110612,臺北市,信義區,基隆路一段,雙 398號至 400號
+110058,臺北市,信義區,基隆路一段,雙 126號至 176巷
+110053,臺北市,信義區,基隆路一段,雙 380號至 398號
+241606,新北市,三重區,大同北路,雙 128號至 132巷
+241034,新北市,三重區,大同北路,雙 120號至 158號''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        # within the upper bound of a range, not a wider rule
+        assert dir_.find('新北市三重區集仁街160號之1') == '241776'
+        assert dir_.find('臺北市大安區光復南路660號之1') == '106641'
+        assert dir_.find('高雄市三民區陽明路302號之1') == '807495'
+        assert dir_.find('高雄市三民區陽明路302之1號') == '807495'
+        # the upper bound of one range and the lower bound of another
+        assert dir_.find('臺北市中山區長春路106號之1') == '104489'
+        assert dir_.find('臺北市松山區八德路二段426號之1') == '105404'
+        assert dir_.find('臺北市信義區基隆路一段398號之1') == '110612'
+        assert dir_.find('臺北市信義區基隆路一段176號之1') == '110408'
+        # an upper bound of a lane
+        assert dir_.find('新北市三重區大同北路132號之1') == '241606'
+        # the wider rules still cover the other numbers
+        assert dir_.find('新北市三重區集仁街162號') == '241074'
+        assert dir_.find('臺北市大安區光復南路662號') == '106048'
+        assert dir_.find('高雄市三民區陽明路304號') == '807035'
+    finally:
+        dir_.close()
