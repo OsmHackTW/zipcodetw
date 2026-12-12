@@ -105,6 +105,13 @@ class Address:
 
     CHINESE_NUMERALS_SET = set('一二三四五六七八九十')
 
+    # a temporary house number, e.g., 臨1號; a lane like 臨1巷 keeps its 臨
+    TEMPORARY_NO_RE = re.compile(r'臨(?=\d+(?:之\d+)*號)')
+
+    # 1號之1 is written 1之1號 by the post office; 1號之2樓 is left alone
+    # because 之2 may be a sub-number or a floor
+    SUBNO_AFTER_NO_RE = re.compile(r'(\d+)號((?:之\d+)+)(?![\d樓])')
+
     @staticmethod
     def normalize(s):
 
@@ -130,6 +137,8 @@ class Address:
             return ''
 
         s = Address.TO_REPLACE_RE.sub(replace, s)
+        s = Address.TEMPORARY_NO_RE.sub('', s)
+        s = Address.SUBNO_AFTER_NO_RE.sub(r'\1\2號', s)
 
         return s
 

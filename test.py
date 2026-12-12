@@ -906,3 +906,64 @@ def test_find_variants():
         assert dir_.find('苗栗縣後龍鎮松仔腳95之9號') == '356007'
     finally:
         dir_.close()
+
+def test_find_variant_bu():
+
+    # 廍 (a sugar mill) is written as 部 by the post office
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+959001,臺東縣,東河鄉,都蘭,全
+959002,臺東縣,東河鄉,舊部,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('台東縣東河鄉都蘭村47鄰舊廍8號') == '959002'
+        assert dir_.find('台東縣東河鄉都蘭村47鄰舊部8號') == '959002'
+    finally:
+        dir_.close()
+
+def test_address_normalize_temporary_no():
+
+    # 臨 marks a temporary house number and is not part of the road name
+
+    assert Address.normalize('下埤臨1號') == '下埤1號'
+    assert Address.normalize('下埤臨1之1號') == '下埤1之1號'
+    assert Address.normalize('臨江街臨5號') == '臨江街5號'
+    # but a lane named with 臨 keeps it
+    assert Address.normalize('五甲二路臨一巷3號') == '五甲2路臨1巷3號'
+    assert Address.normalize('臨海路3號') == '臨海路3號'
+
+def test_address_normalize_subno_after_no():
+
+    # 1號之1 is written 1之1號 by the post office
+
+    assert Address.normalize('下埤1號之1') == '下埤1之1號'
+    assert Address.normalize('下埤1號之1之2') == '下埤1之1之2號'
+    assert Address.normalize('下埤1號-1') == '下埤1之1號'
+    # but it is unclear whether 之2 is a sub-number or a floor
+    assert Address.normalize('市府路1號之2樓') == '市府路1號之2樓'
+    assert Address.normalize('市府路1號3樓之2') == '市府路1號3樓之2'
+
+def test_find_temporary_no_and_subno_after_no():
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+600079,嘉義市,西區,下埤,全
+100001,臺北市,中正區,測試路,單   1號至   5號
+100002,臺北市,中正區,測試路,單   7之   1號
+100003,臺北市,中正區,測試路,雙   2號以上''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('嘉義市西區下埤里11鄰下埤臨1號之1') == '600079'
+        assert dir_.find('嘉義市西區下埤里11鄰下埤臨1號') == '600079'
+        assert dir_.find('臺北市中正區測試路7之1號') == '100002'
+        assert dir_.find('臺北市中正區測試路7號之1') == '100002'
+        assert dir_.find('臺北市中正區測試路臨7號之1') == '100002'
+        assert dir_.find('臺北市中正區測試路臨3號') == '100001'
+        assert dir_.find('臺北市中正區測試路臨4號') == '100003'
+    finally:
+        dir_.close()
