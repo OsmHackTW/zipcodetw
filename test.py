@@ -1015,3 +1015,44 @@ def test_find_subno_within_upper_bound():
         assert dir_.find('高雄市三民區陽明路304號') == '807035'
     finally:
         dir_.close()
+
+def test_find_variants_of_instead_32():
+
+    # the replacement characters of Chunghwa Post (instead_32.xls)
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+100054,臺北市,中正區,廈門街,單  69號以下
+227001,新北市,雙溪區,石筍,連   9號以下
+314002,新竹縣,北埔鄉,水祭子,全
+327006,桃園市,新屋區,番婆汶,全
+553005,南投縣,水里鄉,回窯路,全
+613014,嘉義縣,朴子市,小康榔,全
+624001,嘉義縣,義竹鄉,三腳貓,全
+721007,臺南市,麻豆區,尪祖廟,全
+880033,澎湖縣,馬公市,時裡,全
+100099,臺北市,中正區,其他路,全
+227099,新北市,雙溪區,其他路,全
+314099,新竹縣,北埔鄉,其他路,全
+327099,桃園市,新屋區,其他路,全
+553099,南投縣,水里鄉,其他路,全
+613099,嘉義縣,朴子市,其他路,全
+624099,嘉義縣,義竹鄉,其他路,全
+721099,臺南市,麻豆區,其他路,全
+880099,澎湖縣,馬公市,其他路,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        # 厦 and 笋 is 筍 to the post office, not 夏 and 尹 in the file
+        assert dir_.find('臺北市中正區厦門街1號') == '100054'
+        assert dir_.find('新北市雙溪區石笋1號') == '227001'
+        assert dir_.find('新竹縣北埔鄉水磜子1號') == '314002'
+        assert dir_.find('桃園市新屋區番婆坟1號') == '327006'
+        assert dir_.find('南投縣水里鄉硘磘路1號') == '553005'
+        assert dir_.find('嘉義縣朴子市小槺榔1號') == '613014'
+        assert dir_.find('嘉義縣義竹鄉三脚猫1號') == '624001'
+        assert dir_.find('臺南市麻豆區尫祖庙1號') == '721007'
+        assert dir_.find('澎湖縣馬公市嵵裡1號') == '880033'
+    finally:
+        dir_.close()
