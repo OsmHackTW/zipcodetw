@@ -1056,3 +1056,23 @@ def test_find_variants_of_instead_32():
         assert dir_.find('澎湖縣馬公市嵵裡1號') == '880033'
     finally:
         dir_.close()
+
+def test_find_variant_ke():
+
+    # 壳 is written as 殼 by the post office
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+439013,臺中市,大安區,龜殼路,單 137號以下
+439027,臺中市,大安區,龜殼路,單 155號以上
+439013,臺中市,大安區,龜殼路,雙 182號以下
+439027,臺中市,大安區,龜殼路,雙 200號以上''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('臺中市大安區龜壳里2鄰龜壳路110號') == '439013'
+        assert dir_.find('臺中市大安區龜壳里11鄰龜壳路201號') == '439027'
+        assert dir_.find('臺中市大安區龜殼路110號') == '439013'
+    finally:
+        dir_.close()
