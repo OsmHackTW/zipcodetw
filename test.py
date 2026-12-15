@@ -1076,3 +1076,76 @@ def test_find_variant_ke():
         assert dir_.find('臺中市大安區龜殼路110號') == '439013'
     finally:
         dir_.close()
+
+def test_address_normalize_basement_floor():
+
+    # a basement floor is a negative floor, so it is within 地下3樓至2樓
+    assert Address.tokenize('271號地下3樓') == [('271', '', '', '號'), ('-3', '', '', '樓')]
+    assert Address.tokenize('271號地下三樓') == [('271', '', '', '號'), ('-3', '', '', '樓')]
+    assert Address('復興路1段271號地下3樓').parse(-1) == (-3, 0)
+    # a rule is normalized twice
+    assert Rule('271號地下 3樓至 2樓').tokens == [('271', '', '', '號'), ('-3', '', '', '樓'), ('2', '', '', '樓')]
+    # 地下層 has no number
+    assert Address.tokenize('花源一街地下層') == [('', '', '花源1', '街'), ('', '', '地下層', '')]
+
+def test_find_issue_5():
+
+    # the addresses of issue #5, confirmed against Chunghwa Post's query system
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+402717,臺中市,南區,國光路,297號
+402010,臺中市,南區,國光路,連 155號以下
+402010,臺中市,南區,國光路,連 157號以上
+402007,臺中市,南區,國光路,156號
+100228,臺北市,中正區,青島東路,10號
+100008,臺北市,中正區,青島東路,雙  10號以下
+404015,臺中市,北區,邱厝北巷,全
+404016,臺中市,北區,邱厝南巷,全
+805003,高雄市,旗津區,復興三巷,17之   1號至之   8號
+805002,高雄市,旗津區,復興三巷,17之   9號至之  53號
+805002,高雄市,旗津區,復興巷,全
+432311,臺中市,大肚區,仁德路,60號
+432011,臺中市,大肚區,仁德路,單   3號至 181巷
+432011,臺中市,大肚區,仁德路,雙  90號以下
+402015,臺中市,南區,南平路,雙 238號至 294號
+402016,臺中市,南區,南平路,296號
+402015,臺中市,南區,南平路,雙 298號至 368號
+402021,臺中市,南區,復興路一段,連 270號以下
+402021,臺中市,南區,復興路一段,271號地下 3樓至 2樓
+402026,臺中市,南區,復興路一段,271號 3樓以上
+402021,臺中市,南區,復興路一段,連 272號以上''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        # a sub-number of a number which has its own rule only
+        assert dir_.find('臺中市南區德義里25鄰國光路156之7號') == '402007'
+        assert dir_.find('臺中市南區福興里15鄰南平路296之1號') == '402016'
+        # the number itself and the other rules are unchanged
+        assert dir_.find('臺中市南區國光路156號') == '402007'
+        assert dir_.find('臺中市南區國光路157之1號') == '402010'
+        # 297之1號 is within 157號以上, so the rule of 297號 isn't the one
+        assert dir_.find('臺中市南區國光路297之1號') == '402010'
+        # the upper bound of 以下 goes before the number, confirmed against
+        # Chunghwa Post's query system
+        assert dir_.find('臺北市中正區青島東路10之1號') == '100008'
+        assert dir_.find('臺北市中正區青島東路10號') == '100228'
+
+        # 邱厝北一巷 isn't in the directory; it is within 邱厝北巷
+        assert dir_.find('臺中市北區崇德里1鄰邱厝北一巷27號') == '404015'
+        assert dir_.find('臺中市北區邱厝北一巷27號') == '404015'
+        # 復興三巷 is in the directory, so it isn't 復興巷
+        assert dir_.find('高雄市旗津區復興三巷17之1號') == '805003'
+        assert dir_.find('高雄市旗津區復興三巷17號') == '80500'
+
+        # a named lane is within the ranges of the road, not 60號
+        assert dir_.find('臺中市大肚區大東里26鄰仁德路六六東一巷9弄1號') == '432011'
+        assert dir_.find('臺中市大肚區仁德路60號') == '432311'
+
+        # floors, including the basement ones
+        assert dir_.find('臺中市南區樹義里40鄰復興路一段271號二樓') == '402021'
+        assert dir_.find('臺中市南區復興路一段271號地下1樓') == '402021'
+        assert dir_.find('臺中市南區復興路一段271號3樓') == '402026'
+    finally:
+        dir_.close()

@@ -54,7 +54,8 @@ class Address:
 
     TOKEN_RE = re.compile(r'''
         (?:
-            (?P<no>\d+)
+            # a basement floor is negative, e.g., 地下3樓 is -3樓
+            (?P<no>-?\d+)
             (?P<subno>之\d+)?
             # the deeper levels of the sub-number are dropped, e.g., 1之2之3號
             (?:之\d+)*
@@ -65,7 +66,7 @@ class Address:
         (?:
             (?P<unit>[縣市鄉鎮市區村里鄰路街段巷弄號樓])
             |
-            (?=\d+(?:之\d+)*[巷弄號樓]|$)
+            (?=-?\d+(?:之\d+)*[巷弄號樓]|$)
         )
     ''', re.X)
 
@@ -112,6 +113,9 @@ class Address:
     # because 之2 may be a sub-number or a floor
     SUBNO_AFTER_NO_RE = re.compile(r'(\d+)號((?:之\d+)+)(?![\d樓])')
 
+    # a basement floor, e.g., 地下3樓, is the floor -3 (-3樓) after tokenizing
+    BASEMENT_FLOOR_RE = re.compile(r'地下(?=\d+樓)')
+
     @staticmethod
     def normalize(s):
 
@@ -144,7 +148,11 @@ class Address:
 
     @staticmethod
     def tokenize(addr_str):
-        return Address.TOKEN_RE.findall(Address.normalize(addr_str))
+        # The - of a basement floor is added after the normalization, which
+        # turns - into 之, so normalizing twice is harmless.
+        return Address.TOKEN_RE.findall(
+            Address.BASEMENT_FLOOR_RE.sub('-', Address.normalize(addr_str))
+        )
 
     def __init__(self, addr_str):
         self.tokens = Address.tokenize(addr_str)
@@ -240,6 +248,17 @@ class Rule(Address):
 
         return my_last_pos
 
+    def is_no_with_its_subno(self, his_token):
+        my_token = self.tokens[-1]
+        return (
+            my_token[Address.NO] != '' and
+            my_token[Address.SUBNO] == '' and
+            my_token[Address.UNIT] == '號' and
+            his_token[Address.NO] == my_token[Address.NO] and
+            his_token[Address.SUBNO] != '' and
+            his_token[Address.UNIT] == my_token[Address.UNIT]
+        )
+
     def has_bound(self):
         return self.get_last_pos() < len(self.tokens)-1
 
@@ -254,7 +273,14 @@ class Rule(Address):
 
         i = my_last_pos
         while i >= 0:
-            if self.tokens[i] != addr.tokens[i]:
+            if self.tokens[i] != addr.tokens[i] and not (
+                # A number without a rule token, e.g., 156號, covers its
+                # sub-numbers, e.g., 156之7號. It doesn't in strict mode.
+                not strict and
+                not self.rule_tokens and
+                i == my_last_pos and
+                self.is_no_with_its_subno(addr.tokens[i])
+            ):
                 return False
             i -= 1
 
@@ -295,7 +321,7 @@ class Rule(Address):
         return True
 
     # the ranks of a match; the lower one goes first
-    CLAIMS_SUBNO, MATCHED, WITHIN_UPPER_BOUND = range(3)
+    CLAIMS_SUBNO, MATCHED, WITHIN_UPPER_BOUND, WITHIN_NO = range(4)
 
     def match_rank(self, addr):
 
@@ -306,10 +332,14 @@ class Rule(Address):
         # of a range is an ordinary match, so the order of the CSV decides,
         # e.g., 106之1號 is within 100號至106號, not 106號至116號 which comes
         # later; but the one of 以下 is the last resort, e.g., 313之1號 is
-        # within 單全, not 單313號以下.
+        # within 單全, not 單313號以下. A number without a rule token goes
+        # after it, e.g., 156之7號 is within 156號 only if no other rule
+        # matches; 10之1號 is within 雙10號以下, not 10號.
         if not self.match(addr, strict=True):
             if '至' in self.rule_tokens:
                 return Rule.MATCHED
+            if not self.rule_tokens:
+                return Rule.WITHIN_NO
             return Rule.WITHIN_UPPER_BOUND
 
         # The rule which names the sub-numbers of the number goes first, even
@@ -497,20 +527,84 @@ class Directory:
 
     NEIGHBORHOOD_NO_RE = re.compile(r'[\d一二三四五六七八九十]+')
 
+    def get_unnumbered_lane_tokens_list(self, tokens):
+        '''List the tokens with a numbered lane name which isn't in the
+        directory, e.g., 邱厝北1巷, turned into the lane name without the
+        number, e.g., 邱厝北巷.'''
+
+        tokens_list = []
+        for k in range(len(tokens)-1):
+            token, next_token = tokens[k], tokens[k+1]
+            if (
+                token[Address.NAME] and not token[Address.UNIT] and
+                next_token[Address.NO] and not next_token[Address.SUBNO] and
+                next_token[Address.UNIT] == '巷' and
+                # e.g., 復興3巷 is in the directory, so it isn't 復興巷
+                not any(
+                    self.get_rule_str_zipcode_pairs(
+                        ''.join(''.join(t) for t in tokens[f:k+2])
+                    )
+                    for f in range(k+1)
+                )
+            ):
+                tokens_list.append(
+                    tokens[:k]+
+                    [('', '', token[Address.NAME], '巷')]+
+                    tokens[k+2:]
+                )
+
+        return tokens_list
+
     @within_a_transaction
     def find(self, addr_str):
 
-        addr = Address(addr_str)
+        tokens = Address.tokenize(addr_str)
 
         # The 鄰 is never a part of the head address, but the 村 or 里 may be,
         # e.g., 通南里中山路.
-        addr.tokens = [
-            token for token in addr.tokens
+        tokens = [
+            token for token in tokens
             if not (
                 token[Address.UNIT] == '鄰' and
                 Directory.NEIGHBORHOOD_NO_RE.fullmatch(token[Address.NAME])
             )
         ]
+
+        zipcode = self.find_tokens(tokens)
+
+        # A numbered lane name which isn't in the directory may be within the
+        # lane without the number, e.g., 邱厝北1巷 is within 邱厝北巷.
+        if len(zipcode) < 6:
+            for unnumbered_tokens in self.get_unnumbered_lane_tokens_list(tokens):
+                unnumbered_zipcode = self.find_tokens(unnumbered_tokens)
+                if len(unnumbered_zipcode) > len(zipcode):
+                    zipcode = unnumbered_zipcode
+
+        return zipcode
+
+    def get_named_part_zipcode(self, addr, head_addr_str, rzpairs):
+        '''Get the common part of the ZIP codes of the rules which cover the
+        numbers right after the head address, e.g., 仁德路單3號至181巷, if a
+        named part follows the head address, e.g., 仁德路六六東1巷.'''
+
+        len_head_tokens = len(Address(head_addr_str))
+        if len_head_tokens >= len(addr) or addr.parse(len_head_tokens) != (0, 0):
+            return None
+
+        common_zipcode = None
+        for rule_str, zipcode in rzpairs:
+            rule = Rule(rule_str, head_addr_str)
+            # A rule of a number, e.g., 60號, is of a building or so; it
+            # doesn't cover a named part.
+            if rule.rule_tokens and rule.get_last_pos() == len_head_tokens-1:
+                common_zipcode = Directory.get_common_part(common_zipcode, zipcode)
+
+        return common_zipcode
+
+    def find_tokens(self, tokens):
+
+        addr = Address('')
+        addr.tokens = list(tokens)
 
         len_addr_tokens = len(addr.tokens)
 
@@ -560,12 +654,13 @@ class Directory:
                     rank = rule.match_rank(addr)
                     if rank is not None:
                         ranked_zipcodes.append(((
-                            rank == Rule.WITHIN_UPPER_BOUND,
+                            max(rank, Rule.MATCHED),
                             -rule.get_last_pos(),
                             rank,
                             not rule.has_bound(),
                         ), zipcode))
-                # A sub-number within 以下 only is the last resort. Otherwise
+                # A sub-number within 以下 only, or then within a number
+                # without a rule token only, is the last resort. Otherwise
                 # the rule which matches more tokens exactly goes first, e.g.,
                 # 150之41巷全 is more specific than 150之41號至150之58號; then
                 # the rule which names the sub-number; and the rule without a
@@ -574,6 +669,14 @@ class Directory:
                 # for equal keys.
                 if ranked_zipcodes:
                     return min(ranked_zipcodes, key=lambda pair: pair[0])[1]
+
+                # No rule matches a named part after the head address, e.g.,
+                # 仁德路六六東1巷; it is within the ranges of the head address.
+                named_part_zipcode = self.get_named_part_zipcode(addr, head_addr_str, rzpairs)
+                if named_part_zipcode and len(named_part_zipcode) > len(
+                    self.get_gradual_zipcode(head_addr_str) or ''
+                ):
+                    return named_part_zipcode
 
             # A head address ends with a number, e.g., 鼎金六巷, is trusted
             # only if it has its own rules; 中山東路一段276巷 may just be
