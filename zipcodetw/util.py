@@ -113,6 +113,10 @@ class Address:
     # because 之2 may be a sub-number or a floor
     SUBNO_AFTER_NO_RE = re.compile(r'(\d+)號((?:之\d+)+)(?![\d樓])')
 
+    # a ZIP code (3, 5 or 6 digits) written before the address, e.g.,
+    # 116臺北市; a number of the address, e.g., 271號, isn't one
+    LEADING_ZIPCODE_RE = re.compile(r'^(?:\d{6}|\d{5}|\d{3})(?=[^\d之段路街巷弄號樓縣市鄉鎮區村里鄰])')
+
     # a basement floor, e.g., 地下3樓, is the floor -3 (-3樓) after tokenizing
     BASEMENT_FLOOR_RE = re.compile(r'地下(?=\d+樓)')
 
@@ -141,6 +145,7 @@ class Address:
             return ''
 
         s = Address.TO_REPLACE_RE.sub(replace, s)
+        s = Address.LEADING_ZIPCODE_RE.sub('', s)
         s = Address.TEMPORARY_NO_RE.sub('', s)
         s = Address.SUBNO_AFTER_NO_RE.sub(r'\1\2號', s)
 

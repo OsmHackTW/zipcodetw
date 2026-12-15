@@ -1227,3 +1227,36 @@ def test_find_village_name_with_unit_char():
         assert dir_.find('彰化縣溪州鄉民生路一段村頭巷1號') == '523002'
     finally:
         dir_.close()
+
+def test_address_normalize_leading_zipcode():
+
+    # a ZIP code written before the address is dropped
+    assert Address.normalize('116臺北市文山區下崙路33巷8號') == '臺北市文山區下崙路33巷8號'
+    assert Address.normalize('11601臺北市文山區') == '臺北市文山區'
+    assert Address.normalize('116006臺北市文山區') == '臺北市文山區'
+    assert Address.normalize('１１６ 台北市文山區') == '臺北市文山區'
+    # the address without a ZIP code is unchanged
+    assert Address.normalize('臺北市文山區下崙路33巷8號') == '臺北市文山區下崙路33巷8號'
+    # a number of the address isn't a ZIP code
+    assert Address.normalize('271號3樓') == '271號3樓'
+    assert Address.normalize('100巷2號') == '100巷2號'
+    assert Address.normalize('100之1號') == '100之1號'
+    assert Rule('271號地下 3樓至 2樓').tokens[0] == ('271', '', '', '號')
+
+def test_find_leading_zipcode():
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+116006,臺北市,文山區,下崙路,全
+116099,臺北市,文山區,其他路,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('116臺北市文山區下崙路33巷8號') == '116006'
+        assert dir_.find('11600臺北市文山區下崙路33巷8號') == '116006'
+        assert dir_.find('116006臺北市文山區下崙路33巷8號') == '116006'
+        assert dir_.find('116 台北市文山區下崙路33巷8號') == '116006'
+        assert dir_.find('臺北市文山區下崙路33巷8號') == '116006'
+    finally:
+        dir_.close()
