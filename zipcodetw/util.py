@@ -187,7 +187,8 @@ class Rule(Address):
         |
         以下|以上
         |
-        附號全
+        # N附號 is the same as N附號全
+        附號全?
         |
         [連至單雙全](?=[\d全]|$)
     ''', re.X)
@@ -219,7 +220,8 @@ class Rule(Address):
 
             if token == '連':
                 token = ''
-            elif token == '附號全':
+            elif token in ('附號全', '附號'):
+                token = '附號全'
                 retval = '號'
 
             if token:
@@ -247,6 +249,17 @@ class Rule(Address):
         my_last_pos -= '至' in self.rule_tokens
 
         return my_last_pos
+
+    # the rule tokens which are only about one number and its sub-numbers
+    OF_A_NO_RULE_TOKENS = frozenset(('附號全', '含附號', '及以上附號'))
+    # the rule tokens of a range or a whole road
+    RANGE_RULE_TOKENS = frozenset(('至', '以上', '以下', '含附號以下', '全'))
+
+    def is_of_a_no(self):
+        return bool(
+            self.rule_tokens & Rule.OF_A_NO_RULE_TOKENS and
+            not self.rule_tokens & Rule.RANGE_RULE_TOKENS
+        )
 
     def is_no_with_its_subno(self, his_token):
         my_token = self.tokens[-1]
@@ -594,9 +607,13 @@ class Directory:
         common_zipcode = None
         for rule_str, zipcode in rzpairs:
             rule = Rule(rule_str, head_addr_str)
-            # A rule of a number, e.g., 60號, is of a building or so; it
-            # doesn't cover a named part.
-            if rule.rule_tokens and rule.get_last_pos() == len_head_tokens-1:
+            # A rule of a number, e.g., 60號 or 1附號, is of a building or so;
+            # it doesn't cover a named part.
+            if (
+                rule.rule_tokens and
+                not rule.is_of_a_no() and
+                rule.get_last_pos() == len_head_tokens-1
+            ):
                 common_zipcode = Directory.get_common_part(common_zipcode, zipcode)
 
         return common_zipcode

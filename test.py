@@ -1149,3 +1149,59 @@ def test_find_issue_5():
         assert dir_.find('臺中市南區復興路一段271號3樓') == '402026'
     finally:
         dir_.close()
+
+def test_rule_init_bare_subno():
+
+    # N附號 is the sub-numbers of N, the same as N附號全
+    rule = Rule('臺中市西區五權路1附號', '臺中市西區五權路')
+    assert rule.tokens[-1] == ('1', '', '', '號')
+    assert rule.rule_tokens == {'附號全'}
+
+def test_find_bare_subno():
+
+    # The 1之N號 of 五權路 are within 1附號, confirmed against Chunghwa Post's
+    # query system.
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+403612,臺中市,西區,五權路,1之  67號
+403028,臺中市,西區,五權路,1附號
+403010,臺中市,西區,五權路,單   9號至 205之   1號''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('臺中市西區公民里29鄰五權路1之44號') == '403028'
+        assert dir_.find('臺中市西區公舘里10鄰五權路1之198號') == '403028'
+        assert dir_.find('臺中市西區公民里28鄰五權路1之44之1號') == '403028'
+        assert dir_.find('臺中市西區公民里28鄰五權路1之42巷1號') == '403028'
+        # the sub-number named by its own rule goes first
+        assert dir_.find('臺中市西區五權路1之67號') == '403612'
+        # 1附號 doesn't cover 1號 itself
+        assert dir_.find('臺中市西區五權路1號') == '403'
+        assert dir_.find('臺中市西區五權路9號') == '403010'
+    finally:
+        dir_.close()
+
+def test_find_named_part_not_within_subno_rule():
+
+    # A rule of the sub-numbers of a number, e.g., 75附號, doesn't cover
+    # a named part after the road.
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+720003,臺南市,官田區,二鎮,75附號
+720007,臺南市,官田區,二鎮,全
+831673,高雄市,大寮區,拷潭路,163附號
+831128,高雄市,大寮區,拷潭路,單  25號以上
+831128,高雄市,大寮區,拷潭路,雙  2號以上''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('臺南市官田區二鎮75之1號') == '720003'
+        assert dir_.find('臺南市官田區二鎮甲乙巷75號') == '720007'
+        assert dir_.find('高雄市大寮區拷潭路163之1號') == '831673'
+        assert dir_.find('高雄市大寮區拷潭路甲乙巷163號') == '831128'
+    finally:
+        dir_.close()
