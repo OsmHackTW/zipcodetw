@@ -1205,3 +1205,25 @@ def test_find_named_part_not_within_subno_rule():
         assert dir_.find('高雄市大寮區拷潭路甲乙巷163號') == '831128'
     finally:
         dir_.close()
+
+def test_find_village_name_with_unit_char():
+
+    # The 街 of 頂街里 is a unit char, so 頂街里 is tokenized as 頂街 and
+    # 里...; it is still the village after the district.
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+432001,臺中市,大肚區,福利路,連 110號至 250號
+432099,臺中市,大肚區,其他路,全
+523002,彰化縣,溪州鄉,民生路一段,村頭巷全
+523001,彰化縣,溪州鄉,民生路一段,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('臺中市大肚區頂街里1鄰福利路250號') == '432001'
+        assert dir_.find('臺中市大肚區頂街里福利路250號') == '432001'
+        # 村頭巷 after a road isn't a village
+        assert dir_.find('彰化縣溪州鄉民生路一段村頭巷1號') == '523002'
+    finally:
+        dir_.close()

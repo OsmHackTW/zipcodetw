@@ -568,10 +568,33 @@ class Directory:
 
         return tokens_list
 
+    @staticmethod
+    def rejoin_village(tokens):
+        '''Rejoin a village whose name ends with a unit char, e.g., 頂街里,
+        which is tokenized as 頂街 and 里...; it comes right after the
+        district, e.g., 大肚區頂街里1鄰.'''
+
+        for k in range(2, min(len(tokens), 4)):
+            district, village, rest = tokens[k-2], tokens[k-1], tokens[k]
+            if (
+                district[Address.UNIT] in ('鄉', '鎮', '市', '區') and
+                village[Address.NAME] and
+                village[Address.UNIT] in ('街', '路', '段', '巷', '弄') and
+                rest[Address.NAME][:1] in ('村', '里')
+            ):
+                return (
+                    tokens[:k-1]+
+                    [('', '', village[Address.NAME]+village[Address.UNIT], rest[Address.NAME][0])]+
+                    Address.TOKEN_RE.findall(rest[Address.NAME][1:]+rest[Address.UNIT])+
+                    tokens[k+1:]
+                )
+
+        return tokens
+
     @within_a_transaction
     def find(self, addr_str):
 
-        tokens = Address.tokenize(addr_str)
+        tokens = Directory.rejoin_village(Address.tokenize(addr_str))
 
         # The 鄰 is never a part of the head address, but the 村 or 里 may be,
         # e.g., 通南里中山路.
