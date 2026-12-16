@@ -1260,3 +1260,222 @@ def test_find_leading_zipcode():
         assert dir_.find('臺北市文山區下崙路33巷8號') == '116006'
     finally:
         dir_.close()
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+def load_chp_api():
+    spec = importlib.util.spec_from_file_location(
+        'chp_api', Path(__file__).parent / 'scripts' / 'chp_api.py'
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+def test_chp_api_parse_config():
+
+    chp_api = load_chp_api()
+
+    # the URL has a default
+    config = chp_api.parse_config({'CHP_API_KEY': 'secret-key'})
+    assert config.url == chp_api.DEFAULT_URL
+    assert config.key == 'secret-key'
+    assert config.timeout == chp_api.DEFAULT_TIMEOUT
+
+    config = chp_api.parse_config({
+        'CHP_API_URL': 'https://example.invalid/api/',
+        'CHP_API_KEY': 'secret-key',
+        'CHP_API_TIMEOUT': '2.5',
+    })
+    assert config.url == 'https://example.invalid/api'
+    assert config.timeout == 2.5
+
+    # the URL of an action, as the post office shows it, works too
+    for action in ('GetPostAddrNo', 'GetPostAddr'):
+        config = chp_api.parse_config({
+            'CHP_API_URL': f'{chp_api.DEFAULT_URL}/{action}',
+            'CHP_API_KEY': 'secret-key',
+        })
+        assert config.url == chp_api.DEFAULT_URL
+
+    # the key is never shown
+    assert 'secret-key' not in repr(config)
+    assert chp_api.mask('secret-key-of-a-long-jwt') == 'se********wt'
+    assert chp_api.mask('abc') == '***'
+
+def test_chp_api_parse_config_bad():
+
+    chp_api = load_chp_api()
+
+    with pytest.raises(ValueError, match='CHP_API_KEY is not set'):
+        chp_api.parse_config({})
+
+    # every bad setting is named at once
+    with pytest.raises(ValueError, match='https.*CHP_API_KEY is not set'):
+        chp_api.parse_config({'CHP_API_URL': 'http://example.invalid/api'})
+
+    for timeout in ('0', '-1', 'abc', 'nan', 'inf'):
+        with pytest.raises(ValueError, match='CHP_API_TIMEOUT'):
+            chp_api.parse_config({'CHP_API_KEY': 'k', 'CHP_API_TIMEOUT': timeout})
+
+    # the error doesn't leak the key
+    with pytest.raises(ValueError) as e:
+        chp_api.parse_config({'CHP_API_URL': 'ftp://x', 'CHP_API_KEY': 'secret-key'})
+    assert 'secret-key' not in str(e.value)
+
+class FakeResponse:
+
+    def __init__(self, body):
+        self.body = body
+
+    def read(self):
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+def fake_urlopen(body=None, error=None):
+    # a fake urlopen which records the requests; no request is really sent
+
+    requests = []
+
+    def urlopen(request, timeout):
+        requests.append((request, timeout))
+        if error is not None:
+            raise error
+        return FakeResponse(body)
+
+    urlopen.requests = requests
+    return urlopen
+
+def test_chp_api_get_post_addr_no():
+
+    import json
+    import urllib.parse
+
+    chp_api = load_chp_api()
+    config = chp_api.parse_config({'CHP_API_KEY': 'secret-key', 'CHP_API_TIMEOUT': '3'})
+
+    # the example of the post office
+    urlopen = fake_urlopen(json.dumps({
+        'status': 'OK',
+        'message': '',
+        'result': {
+            'ZipCode': 106001,
+            'PostAddr': '106001臺北市大安區光明里1鄰金山南路二段2號六樓之4',
+            'PostAddrNo': 1060209952,
+        },
+    }).encode('utf-8'))
+
+    found = chp_api.get_post_addr_no(config, '臺北市大安區金山南路２段２號６樓之四', urlopen=urlopen)
+    assert found == chp_api.PostAddrNo(
+        zipcode='106001',
+        post_addr='106001臺北市大安區光明里1鄰金山南路二段2號六樓之4',
+        post_addr_no='1060209952',
+    )
+
+    # POST with the parameters in the query string
+    request, timeout = urlopen.requests[0]
+    assert request.get_method() == 'POST'
+    assert timeout == 3.0
+    url = urllib.parse.urlsplit(request.full_url)
+    assert f'{url.scheme}://{url.netloc}{url.path}' == chp_api.DEFAULT_URL+'/GetPostAddrNo'
+    assert urllib.parse.parse_qs(url.query) == {
+        'Address': ['臺北市大安區金山南路２段２號６樓之四'],
+        'isStandard': ['1'],
+        'APIKey': ['secret-key'],
+    }
+
+    with pytest.raises(ValueError):
+        chp_api.get_post_addr_no(config, ' ', urlopen=urlopen)
+
+def test_chp_api_get_post_addr():
+
+    import json
+    import urllib.parse
+
+    chp_api = load_chp_api()
+    config = chp_api.parse_config({'CHP_API_KEY': 'secret-key'})
+
+    # the example of the post office, which names the address Address
+    urlopen = fake_urlopen(json.dumps({
+        'status': 'OK',
+        'message': '',
+        'result': {
+            'ZipCode': '106001',
+            'Address': '106001臺北市大安區光明里1鄰金山南路二段2號六樓之4',
+            'Longitude': '121.527066472',
+            'Latitude': 25.0338194901,
+            'X': 303188,
+            'Y': 2769627,
+        },
+    }).encode('utf-8'))
+
+    found = chp_api.get_post_addr(config, 1060209952, coordinate=True, urlopen=urlopen)
+    assert found == chp_api.PostAddr(
+        zipcode='106001',
+        post_addr='106001臺北市大安區光明里1鄰金山南路二段2號六樓之4',
+        longitude=121.527066472,
+        latitude=25.0338194901,
+        x=303188.0,
+        y=2769627.0,
+    )
+
+    request, _ = urlopen.requests[0]
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(request.full_url).query)
+    assert query == {'PostAddrNo': ['1060209952'], 'Coordinate': ['1'], 'APIKey': ['secret-key']}
+
+    with pytest.raises(ValueError):
+        chp_api.get_post_addr(config, '10602-09952', urlopen=urlopen)
+
+def test_chp_api_errors():
+
+    import urllib.error
+
+    chp_api = load_chp_api()
+    config = chp_api.parse_config({'CHP_API_KEY': 'secret-key'})
+
+    http_error = urllib.error.HTTPError(
+        chp_api.DEFAULT_URL+'/GetPostAddrNo?APIKey=secret-key', 403, 'Forbidden', {}, io.BytesIO()
+    )
+
+    cases = [
+        (fake_urlopen(b'{"status": "ERROR", "message": "APIKey error", "result": null}'), 'APIKey error'),
+        (fake_urlopen(b'{"status": "OK", "message": ""}'), 'no result'),
+        (fake_urlopen(b'<html>busy</html>'), 'not JSON'),
+        (fake_urlopen(b'[]'), 'unexpected response'),
+        (fake_urlopen(error=http_error), 'HTTP 403'),
+        (fake_urlopen(error=urllib.error.URLError('timed out')), 'cannot reach'),
+        (fake_urlopen(error=TimeoutError('timed out')), 'cannot reach'),
+    ]
+
+    for urlopen, message in cases:
+        with pytest.raises(chp_api.ChpApiError, match=message) as e:
+            chp_api.get_post_addr_no(config, '臺北市大安區金山南路2段2號', urlopen=urlopen)
+        # the key, which is a part of the URL, never leaks
+        assert 'secret-key' not in str(e.value)
+        assert e.value.__cause__ is None
+
+    # the response held by an HTTP error is closed
+    assert http_error.fp.closed
+
+def test_chp_api_load_config(tmp_path, monkeypatch):
+
+    pytest.importorskip('dotenv')
+    chp_api = load_chp_api()
+
+    for name in ('CHP_API_URL', 'CHP_API_KEY', 'CHP_API_TIMEOUT'):
+        monkeypatch.delenv(name, raising=False)
+
+    env_path = tmp_path / '.env'
+    env_path.write_text('CHP_API_KEY=from-file\n', encoding='utf-8')
+    assert chp_api.load_config(env_path).key == 'from-file'
+
+    # the environment wins over the .env
+    monkeypatch.setenv('CHP_API_KEY', 'from-env')
+    assert chp_api.load_config(env_path).key == 'from-env'

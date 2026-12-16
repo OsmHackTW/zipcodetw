@@ -49,6 +49,9 @@ setup(
 
     packages = find_packages(),
     python_requires = '>=3.13',
+    # for scripts/chp_api.py, which reads the settings of the post office's
+    # API from .env; the library itself has no dependency
+    extras_require = {'chp-api': ['python-dotenv']},
     package_data = {'zipcodetw': ['*.csv', '*.db']},
 
     cmdclass = {'build_py': zipcodetw_build_py},

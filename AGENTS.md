@@ -26,7 +26,14 @@ python web/zipcodetw_server.py
 
 # Benchmark find() against the built index
 python scripts/benchmark.py
+
+# Check the settings of Chunghwa Post's API (needs python-dotenv, the chp-api extra)
+python scripts/chp_api.py --check
+# Ask the post office's API, and compare its ZIP code with zipcodetw's
+python scripts/chp_api.py 臺北市大安區金山南路2段2號
 ```
+
+`scripts/chp_api.py` is a client of Chunghwa Post's Web API (https://nsda.post.gov.tw/Frontend/WebAPIService/): `get_post_addr_no` (`GetPostAddrNo`, by address) and `get_post_addr` (`GetPostAddr`, by address code). As the post office's guide does, it POSTs with every parameter, `APIKey` included, in the query string, and reads `{status, message, result}`; anything but `status == 'OK'` raises `ChpApiError`, whose message never has the key. The key is only for a member and is bound to the registered IP. Its settings (`CHP_API_KEY`; optional `CHP_API_URL`, the base URL shared by both actions (`…/Api/OpenAPI`, the default; the script adds `/GetPostAddrNo` or `/GetPostAddr`), which may also be an action's URL, and `CHP_API_TIMEOUT`) are read from the environment or from `.env` at the repo root (gitignored; `.env.example` lists them); a variable already in the environment wins. It uses only the standard library for HTTP and is a separate script so the library keeps no runtime dependency. Its tests use a fake `urlopen` and never call the API; the `load_config` test is skipped without `python-dotenv`.
 
 All tests pass under pytest with warnings treated as errors (`python -W error -m pytest test.py -W error`). `.travis.yml` is stale: it runs `nosetests`, installs from a nonexistent `requirements.txt`, and lists Python 2.6 to 3.6.
 
