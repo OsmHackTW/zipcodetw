@@ -52,6 +52,14 @@ with open(_variants_csv_path, encoding='utf-8-sig', newline='') as _variants_csv
 
 class Address:
 
+    # the cities and districts of the post office whose names contain a unit
+    # char, e.g., 前鎮區 or 阿里山鄉; test.py checks that the list is complete
+    AREA_NAMES_WITH_UNIT_CHAR = (
+        '佳里區', '八里區', '前鎮區', '后里區', '埔里鎮', '大村鄉', '大里區',
+        '太麻里鄉', '富里鄉', '左鎮區', '平鎮區', '新市區', '水里鄉', '玉里鎮',
+        '番路鄉', '萬里區', '阿里山鄉',
+    )
+
     TOKEN_RE = re.compile(r'''
         (?:
             # a basement floor is negative, e.g., 地下3樓 is -3樓
@@ -61,7 +69,11 @@ class Address:
             (?:之\d+)*
             (?=[巷弄號樓]|$)
             |
-            (?P<name>.+?)
+            # e.g., 前鎮 of 前鎮區, which isn't 前 and 鎮
+            (?P<name>'''+'|'.join(
+                re.escape(name[:-1])+'(?='+name[-1]+')'
+                for name in AREA_NAMES_WITH_UNIT_CHAR
+            )+r'''|.+?)
         )
         (?:
             (?P<unit>[縣市鄉鎮市區村里鄰路街段巷弄號樓])

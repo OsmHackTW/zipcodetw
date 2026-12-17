@@ -71,6 +71,33 @@ def test_address_init_normalization_chinese_number():
     assert Address.normalize('敬業一路') == '敬業1路'
     assert Address.normalize('愛富三街') == '愛富3街'
 
+def test_address_tokenize_area_name_with_unit_char():
+
+    # The name of a district may contain a unit char, e.g., 前鎮區; it is still
+    # one token, and so is the 鎮東 of 鎮東里 after it.
+    assert Address.tokenize('高雄市前鎮區鎮東里6鄰鎮川三巷4號') == [
+        ('', '', '高雄', '市'), ('', '', '前鎮', '區'), ('', '', '鎮東', '里'),
+        ('', '', '6', '鄰'), ('', '', '鎮川', ''), ('3', '', '', '巷'), ('4', '', '', '號'),
+    ]
+    assert Address.tokenize('嘉義縣阿里山鄉') == [('', '', '嘉義', '縣'), ('', '', '阿里山', '鄉')]
+    assert Address.tokenize('臺南市新市區') == [('', '', '臺南', '市'), ('', '', '新市', '區')]
+    # the name is a district only if 區, 鄉 or 鎮 follows it
+    assert ('', '', '平鎮', '區') not in Address.tokenize('桃園市平鎮路1號')
+
+def test_address_tokenize_every_area_name():
+
+    # every city and district of the post office is one token
+
+    import csv
+    from zipcodetw import _chp_csv_path
+
+    with open(_chp_csv_path, encoding='utf-8', newline='') as f:
+        rows = list(csv.reader(f))[1:]
+
+    for name in sorted({name for row in rows for name in row[1:3]}):
+        tokens = Address.tokenize(name)
+        assert len(tokens) == 1, (name, tokens)
+
 def test_address_flat():
 
     addr = Address('臺北市大安區市府路1之1號')
@@ -1143,6 +1170,30 @@ def test_rule_init_floor_range():
     # a rule without a floor condition
     assert Rule('雙 288號至 306號').floor_range is None
     assert Rule('高雄市楠梓區惠豐街雙 286號至 300號', '高雄市楠梓區惠豐街').floor_range is None
+
+def test_find_area_name_with_unit_char():
+
+    # confirmed against Chunghwa Post's API
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+806030,高雄市,前鎮區,鎮川三巷,全
+806033,高雄市,前鎮區,鎮東一街,全
+806033,高雄市,前鎮區,鎮東街,全
+806099,高雄市,前鎮區,其他路,全
+412002,臺中市,大里區,中興路二段,全
+412099,臺中市,大里區,其他路,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('高雄市前鎮區鎮東里6鄰鎮川三巷4號') == '806030'
+        assert dir_.find('高雄市前鎮區鎮東里鎮東一街10號') == '806033'
+        assert dir_.find('高雄市前鎮區鎮川三巷4號') == '806030'
+        assert dir_.find('前鎮區鎮東街1號') == '806033'
+        assert dir_.find('臺中市大里區中興路二段1號') == '412002'
+    finally:
+        dir_.close()
 
 def test_find_floor_range():
 
