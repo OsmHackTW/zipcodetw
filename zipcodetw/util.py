@@ -88,9 +88,12 @@ class Address:
         |
         [０-９]
         |
-        [一二三四五六七八九]?
-        十?
-        [一二三四五六七八九]
+        (?:
+            [一二三四五六七八九]?十?[一二三四五六七八九]
+            |
+            # a multiple of ten, e.g., 十 or 二十
+            [一二三四五六七八九]?十
+        )
         (?=[段路街巷弄號樓])
     ''', re.X)
 
@@ -134,14 +137,14 @@ class Address:
             if found in Address.TO_REPLACE_MAP:
                 return Address.TO_REPLACE_MAP[found]
 
-            # for '十一' to '九十九'
+            # for '十' to '九十九'
             if found[0] in Address.CHINESE_NUMERALS_SET:
-                len_found = len(found)
-                if len_found == 2:
-                    # 十一 is 11, but 二一 is 21
-                    return Address.TO_REPLACE_MAP.get(found[0], '1')+Address.TO_REPLACE_MAP[found[1]]
-                if len_found == 3:
-                    return Address.TO_REPLACE_MAP[found[0]]+Address.TO_REPLACE_MAP[found[2]]
+                if '十' in found:
+                    # 十 is 10, 十一 is 11, 二十 is 20 and 二十一 is 21
+                    tens, _, ones = found.partition('十')
+                    return Address.TO_REPLACE_MAP.get(tens, '1')+Address.TO_REPLACE_MAP.get(ones, '0')
+                # 二一 is 21
+                return Address.TO_REPLACE_MAP[found[0]]+Address.TO_REPLACE_MAP[found[1]]
 
             return ''
 
@@ -175,6 +178,16 @@ class Address:
     def __repr__(self):
         return f'Address({self.flat()!r})'
 
+    def get_floor(self, start_idx):
+        '''Get the floor written from the start index on; an address without
+        a floor is on the 1st floor, as it is to the post office.'''
+
+        for token in self.tokens[start_idx:]:
+            if token[Address.UNIT] == '樓' and token[Address.NO]:
+                return int(token[Address.NO])
+
+        return 1
+
     def parse(self, idx):
         try:
             token = self.tokens[idx]
@@ -201,6 +214,41 @@ class Rule(Address):
 
     OMITTED_NO_RE = re.compile(r'(\d+)(之\d+號至)(?=之\d+號)')
 
+    # the floor condition at the end of a rule, after its numbers, e.g.,
+    # 雙188號至202號2樓以上, 22巷雙36號以下2樓以下, 56號地下1樓至1樓
+    FLOOR_RANGE_RE = re.compile(r'''
+        (?<=[號巷弄全上下])
+        (?P<low_basement>地下)?(?P<low>\d+)樓
+        (?:
+            (?P<bound>以上|以下)
+            |
+            至(?P<high_basement>地下)?(?P<high>\d+)樓
+        )?
+        $
+    ''', re.X)
+
+    @staticmethod
+    def part_floor_range(rule_str):
+        '''Part the floor condition from the end of a normalized rule, as the
+        range of floors, (low, high), where None is unbounded.'''
+
+        m = Rule.FLOOR_RANGE_RE.search(rule_str)
+        if not m:
+            return (None, rule_str)
+
+        low = int(m.group('low')) * (-1 if m.group('low_basement') else 1)
+        if m.group('high'):
+            high = int(m.group('high')) * (-1 if m.group('high_basement') else 1)
+            floor_range = (low, high)
+        elif m.group('bound') == '以上':
+            floor_range = (low, None)
+        elif m.group('bound') == '以下':
+            floor_range = (None, low)
+        else:
+            floor_range = (low, low)
+
+        return (floor_range, rule_str[:m.start()])
+
     @staticmethod
     def part(rule_str, head_addr_str=''):
 
@@ -216,6 +264,9 @@ class Rule(Address):
 
         # the number of the upper bound may be omitted, e.g., 7之1號至之10號
         rule_str = Rule.OMITTED_NO_RE.sub(r'\1\2\1', rule_str)
+
+        # The floor condition has its own 以上, 以下 or 至.
+        floor_range, rule_str = Rule.part_floor_range(rule_str)
 
         rule_tokens = set()
 
@@ -237,10 +288,10 @@ class Rule(Address):
 
         addr_str = Rule.RULE_TOKEN_RE.sub(extract, rule_str)
 
-        return (rule_tokens, head_addr_str+addr_str)
+        return (rule_tokens, floor_range, head_addr_str+addr_str)
 
     def __init__(self, rule_str, head_addr_str=''):
-        self.rule_tokens, addr_str = Rule.part(rule_str, head_addr_str)
+        self.rule_tokens, self.floor_range, addr_str = Rule.part(rule_str, head_addr_str)
         super().__init__(addr_str)
 
     def __repr__(self):
@@ -278,6 +329,12 @@ class Rule(Address):
             his_token[Address.UNIT] == my_token[Address.UNIT]
         )
 
+    def is_within_floor_range(self, floor):
+        if self.floor_range is None:
+            return True
+        low, high = self.floor_range
+        return (low is None or floor >= low) and (high is None or floor <= high)
+
     def has_bound(self):
         return self.get_last_pos() < len(self.tokens)-1
 
@@ -302,6 +359,11 @@ class Rule(Address):
             ):
                 return False
             i -= 1
+
+        # check the floor condition
+
+        if not self.is_within_floor_range(addr.get_floor(my_last_pos+1)):
+            return False
 
         # check the rule tokens
 

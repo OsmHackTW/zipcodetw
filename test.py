@@ -61,6 +61,12 @@ def test_address_init_normalization_chinese_number():
     assert Address.normalize('十八路') == '18路'
     assert Address.normalize('三十八街') == '38街'
 
+    # a multiple of ten
+    assert Address.normalize('十號') == '10號'
+    assert Address.normalize('二十巷') == '20巷'
+    assert Address.normalize('130號十樓') == '130號10樓'
+    assert Address.normalize('130號九十樓') == '130號90樓'
+
     assert Address.normalize('信義路一段') == '信義路1段'
     assert Address.normalize('敬業一路') == '敬業1路'
     assert Address.normalize('愛富三街') == '愛富3街'
@@ -1113,9 +1119,82 @@ def test_address_normalize_basement_floor():
     assert Address.tokenize('271號地下三樓') == [('271', '', '', '號'), ('-3', '', '', '樓')]
     assert Address('復興路1段271號地下3樓').parse(-1) == (-3, 0)
     # a rule is normalized twice
-    assert Rule('271號地下 3樓至 2樓').tokens == [('271', '', '', '號'), ('-3', '', '', '樓'), ('2', '', '', '樓')]
+    rule = Rule('271號地下 3樓至 2樓')
+    assert rule.tokens == [('271', '', '', '號')]
+    assert rule.floor_range == (-3, 2)
     # 地下層 has no number
     assert Address.tokenize('花源一街地下層') == [('', '', '花源1', '街'), ('', '', '地下層', '')]
+
+def test_rule_init_floor_range():
+
+    # the floor condition at the end of a rule is kept apart from its numbers
+    rule = Rule('雙 188號至 202號 2樓以上')
+    assert rule.tokens == [('188', '', '', '號'), ('202', '', '', '號')]
+    assert rule.rule_tokens == {'雙', '至'}
+    assert rule.floor_range == (2, None)
+    assert Rule('雙 248號至 280號 2樓以下').floor_range == (None, 2)
+    assert Rule('雙  20號以下 1樓').floor_range == (1, 1)
+    assert Rule('雙  20號以下 1樓').rule_tokens == {'雙', '以下'}
+    assert Rule('單 101號至 139號 3樓至12樓').floor_range == (3, 12)
+    assert Rule('5號地下1樓').floor_range == (-1, -1)
+    assert Rule('22巷雙  36號以下 3樓以上').tokens == [('22', '', '', '巷'), ('36', '', '', '號')]
+    assert Rule('267巷全 1樓').rule_tokens == {'全'}
+    assert Rule('153之   1號至之   2號 3樓以上').tokens == [('153', '之1', '', '號'), ('153', '之2', '', '號')]
+    # a rule without a floor condition
+    assert Rule('雙 288號至 306號').floor_range is None
+    assert Rule('高雄市楠梓區惠豐街雙 286號至 300號', '高雄市楠梓區惠豐街').floor_range is None
+
+def test_find_floor_range():
+
+    # A rule may have a floor condition after its numbers. An address without
+    # a floor is on the 1st floor. Confirmed against Chunghwa Post's API.
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+813753,高雄市,左營區,文萊路,雙 276號至 282號 2樓以上
+813742,高雄市,左營區,文萊路,雙 288號至 306號
+813002,高雄市,左營區,文萊路,雙 276號至 286號 1樓
+811220,高雄市,楠梓區,惠豐街,雙 188號至 202號 2樓以上
+811220,高雄市,楠梓區,惠豐街,雙 248號至 280號 3樓以上
+811218,高雄市,楠梓區,惠豐街,雙 286號至 300號
+811017,高雄市,楠梓區,惠豐街,雙 188號至 202號 1樓
+811017,高雄市,楠梓區,惠豐街,雙 230號至 232號
+811017,高雄市,楠梓區,惠豐街,雙 248號至 280號 2樓以下
+811716,高雄市,楠梓區,加宏路,22巷單  21號以下
+811716,高雄市,楠梓區,加宏路,22巷雙  36號以下 3樓以上
+811012,高雄市,楠梓區,加宏路,22巷雙  36號以下 2樓以下
+830695,高雄市,鳳山區,四維街,雙 116號至 152號 2樓以上
+830061,高雄市,鳳山區,四維街,雙 106號至 112號
+802426,高雄市,苓雅區,六合路,雙  56號至  60號 2樓以上
+802015,高雄市,苓雅區,六合路,雙  56號至  60號地下 1樓至 1樓''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('高雄市左營區文萊路278號') == '813002'
+        assert dir_.find('高雄市左營區文萊路278號1樓') == '813002'
+        assert dir_.find('高雄市左營區文萊路278號3樓') == '813753'
+        assert dir_.find('高雄市左營區新光里19鄰文萊路278號三樓') == '813753'
+        assert dir_.find('高雄市楠梓區惠豐街202號') == '811017'
+        assert dir_.find('高雄市楠梓區惠豐街202號1樓') == '811017'
+        assert dir_.find('高雄市楠梓區惠豐街202號4樓') == '811220'
+        assert dir_.find('高雄市楠梓區惠豐里16鄰惠豐街202號四樓') == '811220'
+        assert dir_.find('高雄市楠梓區惠豐街250號') == '811017'
+        assert dir_.find('高雄市楠梓區惠豐街250號2樓') == '811017'
+        assert dir_.find('高雄市楠梓區惠豐街250號3樓') == '811220'
+        assert dir_.find('高雄市楠梓區加宏路22巷36號') == '811012'
+        assert dir_.find('高雄市楠梓區加宏路22巷36號2樓') == '811012'
+        assert dir_.find('高雄市楠梓區加宏路22巷36號3樓') == '811716'
+        # no rule covers the 1st floor
+        assert dir_.find('高雄市鳳山區四維街130號') == '830'
+        assert dir_.find('高雄市鳳山區四維街130號10樓') == '830695'
+        assert dir_.find('高雄市鳳山區東門里13鄰四維街130號十樓') == '830695'
+        # the basement
+        assert dir_.find('高雄市苓雅區六合路56號地下1樓') == '802015'
+        assert dir_.find('高雄市苓雅區六合路56號') == '802015'
+        assert dir_.find('高雄市苓雅區六合路56號2樓') == '802426'
+    finally:
+        dir_.close()
 
 def test_find_issue_5():
 
