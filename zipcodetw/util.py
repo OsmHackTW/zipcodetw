@@ -699,7 +699,55 @@ class Directory:
                 if len(unnumbered_zipcode) > len(zipcode):
                     zipcode = unnumbered_zipcode
 
+        # A number right after a place which isn't in the directory, e.g., the
+        # old address 玉庫106號, may be within the road of the same name.
+        if len(zipcode) < 6:
+            road_zipcode = self.get_road_of_place_zipcode(tokens)
+            if road_zipcode and len(road_zipcode) > len(zipcode):
+                zipcode = road_zipcode
+
         return zipcode
+
+    # the units of a road named after a place, e.g., 玉庫路 of 玉庫
+    ROAD_OF_PLACE_UNITS = ('路', '街')
+
+    def get_road_of_place_zipcode(self, tokens):
+        '''Get the ZIP code of the roads named after a place which is followed
+        by a number, e.g., 玉庫路 of 玉庫106號, if their rules which cover more
+        than one number agree; a rule of a single number, e.g., 475號, is of
+        a building. The place must not be in the directory itself, and the 村
+        or 里 before it is ignored.'''
+
+        for k in range(len(tokens)-1):
+            token, next_token = tokens[k], tokens[k+1]
+            if not (
+                token[Address.NAME] and not token[Address.UNIT] and
+                next_token[Address.NO] and next_token[Address.UNIT] == '號'
+            ):
+                continue
+
+            area_tokens = [t for t in tokens[:k] if t[Address.UNIT] not in ('村', '里')]
+
+            # A place in the directory, e.g., 福星 of 福星街, has its own rules.
+            if self.get_rule_str_zipcode_pairs(
+                ''.join(''.join(t) for t in area_tokens+[token])
+            ):
+                continue
+
+            zipcodes = set()
+            for unit in Directory.ROAD_OF_PLACE_UNITS:
+                road_addr_str = ''.join(
+                    ''.join(t) for t in area_tokens+[('', '', token[Address.NAME], unit)]
+                )
+                for rule_str, rule_zipcode in self.get_rule_str_zipcode_pairs(road_addr_str):
+                    rule = Rule(rule_str, road_addr_str)
+                    if rule.rule_tokens and not rule.is_of_a_no():
+                        zipcodes.add(rule_zipcode)
+
+            if len(zipcodes) == 1:
+                return zipcodes.pop()
+
+        return None
 
     def get_named_part_zipcode(self, addr, head_addr_str, rzpairs):
         '''Get the common part of the ZIP codes of the rules which cover the

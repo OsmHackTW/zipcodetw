@@ -1219,6 +1219,47 @@ def test_find_area_name_with_unit_char():
     finally:
         dir_.close()
 
+def test_find_place_with_road_of_its_name():
+
+    # An old address may have a number right after a place, e.g., 玉庫106號,
+    # which isn't in the directory. It is within the road of the same name,
+    # 玉庫路, only if the rules of the road which cover more than one number
+    # agree; the rules of a single number, e.g., 475號, are buildings.
+    # Confirmed against Chunghwa Post's API, which maps 玉庫106號 to
+    # 玉崑六街118號 and 玉庫33之3號 to 玉庫路612號, both 822001.
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+822001,高雄市,阿蓮區,玉安街,全
+822410,高雄市,阿蓮區,玉庫路,475號
+822409,高雄市,阿蓮區,玉庫路,555號
+822001,高雄市,阿蓮區,玉庫路,全
+822001,高雄市,阿蓮區,玉崑一街,全
+822099,高雄市,阿蓮區,其他路,全
+806030,高雄市,前鎮區,草衙一路,單 101號以下
+806040,高雄市,前鎮區,草衙一路,單 103號以上
+806099,高雄市,前鎮區,其他路,全
+360013,苗栗縣,苗栗市,福星,連   7號至 239號
+360031,苗栗縣,苗栗市,福星,連 240號以上
+360004,苗栗縣,苗栗市,福星街,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('高雄市阿蓮區玉庫里9鄰玉庫106號') == '822001'
+        assert dir_.find('822高雄市阿蓮區玉庫里3鄰玉庫33之3號') == '822001'
+        assert dir_.find('高雄市阿蓮區玉庫106號') == '822001'
+        # the road itself is unchanged
+        assert dir_.find('高雄市阿蓮區玉庫路475號') == '822410'
+        # the rules of the road don't agree
+        assert dir_.find('高雄市前鎮區草衙1號') == '8060'
+        # 福星 has its own rules, so 福星1號 isn't within 福星街 (360004); it
+        # is the common part of the rules of 福星, and the post office gives
+        # 360 only
+        assert dir_.find('苗栗縣苗栗市福星1號') == '3600'
+    finally:
+        dir_.close()
+
 def test_find_floor_range():
 
     # A rule may have a floor condition after its numbers. An address without
