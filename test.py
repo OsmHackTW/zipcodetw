@@ -1475,6 +1475,40 @@ def test_find_village_name_with_unit_char():
     finally:
         dir_.close()
 
+def test_address_normalize_attached_no():
+
+    # 附N is a sub-number, the same as 之N
+    assert Address.normalize('內厝路87附1號') == '內厝路87之1號'
+    assert Address.normalize('鼓山三路100之4附1號') == '鼓山3路100之4之1號'
+    assert Address.tokenize('中洲二路64之5附1號') == [('', '', '中洲2', '路'), ('64', '之5', '', '號')]
+    # the rule tokens are unchanged
+    assert Address.normalize('1附號') == '1附號'
+    assert Address.normalize('1號含附號') == '1號含附號'
+    assert Rule('雙 64號含附號').rule_tokens == {'雙', '含附號'}
+
+def test_find_attached_no():
+
+    # confirmed against Chunghwa Post's API, which writes 87之1號 as 87附1號
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+805005,高雄市,旗津區,中洲二路,單 149號以下
+805006,高雄市,旗津區,中洲二路,單 151號至 181號
+805005,高雄市,旗津區,中洲二路,雙 248號以下
+831125,高雄市,大寮區,內厝路,全
+831099,高雄市,大寮區,其他路,全
+804013,高雄市,鼓山區,鼓山三路,雙   6巷至 112號
+804053,高雄市,鼓山區,鼓山三路,雙 114號至 268號''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('80500高雄市旗津區中洲里3鄰中洲二路64之5附1號') == '805005'
+        assert dir_.find('高雄市大寮區永芳里18鄰內厝路87附1號') == '831125'
+        assert dir_.find('8040高雄市鼓山區建國里15鄰鼓山三路100之4附1號') == '804013'
+    finally:
+        dir_.close()
+
 def test_address_normalize_leading_zipcode():
 
     # a ZIP code written before the address is dropped
@@ -1492,6 +1526,8 @@ def test_address_normalize_leading_zipcode():
     assert Address.normalize('271號3樓') == '271號3樓'
     assert Address.normalize('100巷2號') == '100巷2號'
     assert Address.normalize('100之1號') == '100之1號'
+    assert Address.normalize('87附1號') == '87之1號'
+    assert Address.normalize('1附號') == '1附號'
     assert Rule('271號地下 3樓至 2樓').tokens[0] == ('271', '', '', '號')
 
 def test_find_leading_zipcode():

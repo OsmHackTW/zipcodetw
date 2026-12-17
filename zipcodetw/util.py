@@ -124,6 +124,10 @@ class Address:
     # a temporary house number, e.g., 臨1號; a lane like 臨1巷 keeps its 臨
     TEMPORARY_NO_RE = re.compile(r'臨(?=\d+(?:之\d+)*號)')
 
+    # 附N is a sub-number, the same as 之N, e.g., 87附1號 is 87之1號 and
+    # 64之5附1號 is 64之5之1號; the 附號 of a rule has no number
+    ATTACHED_NO_RE = re.compile(r'(?<=\d)附(?=\d+號)')
+
     # 1號之1 is written 1之1號 by the post office; 1號之2樓 is left alone
     # because 之2 may be a sub-number or a floor
     SUBNO_AFTER_NO_RE = re.compile(r'(\d+)號((?:之\d+)+)(?![\d樓])')
@@ -131,7 +135,7 @@ class Address:
     # a number written before the address is dropped, whatever its length,
     # e.g., the ZIP code of 116臺北市 or the truncated one of 8450高雄市; a
     # number of the address, e.g., 271號, isn't one
-    LEADING_ZIPCODE_RE = re.compile(r'^\d+(?=[^\d之段路街巷弄號樓縣市鄉鎮區村里鄰])')
+    LEADING_ZIPCODE_RE = re.compile(r'^\d+(?=[^\d之附段路街巷弄號樓縣市鄉鎮區村里鄰])')
 
     # a basement floor, e.g., 地下3樓, is the floor -3 (-3樓) after tokenizing
     BASEMENT_FLOOR_RE = re.compile(r'地下(?=\d+樓)')
@@ -163,6 +167,7 @@ class Address:
         s = Address.TO_REPLACE_RE.sub(replace, s)
         s = Address.LEADING_ZIPCODE_RE.sub('', s)
         s = Address.TEMPORARY_NO_RE.sub('', s)
+        s = Address.ATTACHED_NO_RE.sub('之', s)
         s = Address.SUBNO_AFTER_NO_RE.sub(r'\1\2號', s)
 
         return s
