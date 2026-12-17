@@ -1092,7 +1092,8 @@ def test_find_variants_of_instead_32():
 
 def test_find_variants_of_kaohsiung():
 
-    # 磘 is written as 嗂 or 窯 in the file, 碱 as 鹼 and 寳 as 寶
+    # 磘 is written as 嗂 or 窯 in the file, 碱 as 鹼, 寳 as 寶, 畓 as 沓,
+    # 衆 as 眾, 廸 as 迪, 褔 as 福, 鍚 as 錫, 横 as 橫 and 堺 as 界
 
     chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
 832013,高雄市,林園區,頂嗂溝,全
@@ -1102,7 +1103,21 @@ def test_find_variants_of_kaohsiung():
 830045,高雄市,鳳山區,武營路台鹼新村,全
 830099,高雄市,鳳山區,其他路,全
 845053,高雄市,內門區,寶林,全
-845099,高雄市,內門區,其他路,全''')
+845099,高雄市,內門區,其他路,全
+812017,高雄市,小港區,山沓路,全
+812099,高雄市,小港區,其他路,全
+820113,高雄市,岡山區,眾和巷,28弄全
+820099,高雄市,岡山區,其他路,全
+804013,高雄市,鼓山區,迪化街,全
+804099,高雄市,鼓山區,其他路,全
+803004,高雄市,鹽埕區,五福四路,全
+803099,高雄市,鹽埕區,其他路,全
+849001,高雄市,那瑪夏區,錫安山,全
+849099,高雄市,那瑪夏區,其他路,全
+807004,高雄市,三民區,中華橫巷,單  23號以上
+807006,高雄市,三民區,中華橫巷,單  21號以下
+825007,高雄市,橋頭區,北界西路,全
+825099,高雄市,橋頭區,其他路,全''')
 
     dir_ = Directory(':memory:', keep_alive=True)
     dir_.load_chp_csv(chp_csv_lines)
@@ -1116,6 +1131,15 @@ def test_find_variants_of_kaohsiung():
         assert dir_.find('高雄市鳳山區武營路台鹼新村3巷4之3號') == '830045'
         assert dir_.find('8450高雄市內門區永富里8鄰寳林1之11號') == '845053'
         assert dir_.find('高雄市內門區永富里8鄰寶林1之11號') == '845053'
+        # confirmed against Chunghwa Post's API, which doesn't know 廸, 鍚
+        # or 横 but knows 迪化街, 錫安山 and 中華橫巷
+        assert dir_.find('高雄市小港區山明里11鄰山畓路28號') == '812017'
+        assert dir_.find('高雄市岡山區嘉峰里7鄰衆和巷28弄45號') == '820113'
+        assert dir_.find('高雄市鼓山區平和里16鄰廸化街16號四樓') == '804013'
+        assert dir_.find('高雄市鹽埕區育仁里9鄰五褔四路82號') == '803004'
+        assert dir_.find('高雄市那瑪夏區南沙魯里6鄰鍚安山36號') == '849001'
+        assert dir_.find('高雄市三民區德西里3鄰中華横巷35號') == '807004'
+        assert dir_.find('高雄市橋頭區頂鹽里1鄰北堺西路10號') == '825007'
     finally:
         dir_.close()
 
