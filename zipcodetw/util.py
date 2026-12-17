@@ -113,9 +113,10 @@ class Address:
     # because 之2 may be a sub-number or a floor
     SUBNO_AFTER_NO_RE = re.compile(r'(\d+)號((?:之\d+)+)(?![\d樓])')
 
-    # a ZIP code (3, 5 or 6 digits) written before the address, e.g.,
-    # 116臺北市; a number of the address, e.g., 271號, isn't one
-    LEADING_ZIPCODE_RE = re.compile(r'^(?:\d{6}|\d{5}|\d{3})(?=[^\d之段路街巷弄號樓縣市鄉鎮區村里鄰])')
+    # a number written before the address is dropped, whatever its length,
+    # e.g., the ZIP code of 116臺北市 or the truncated one of 8450高雄市; a
+    # number of the address, e.g., 271號, isn't one
+    LEADING_ZIPCODE_RE = re.compile(r'^\d+(?=[^\d之段路街巷弄號樓縣市鄉鎮區村里鄰])')
 
     # a basement floor, e.g., 地下3樓, is the floor -3 (-3樓) after tokenizing
     BASEMENT_FLOOR_RE = re.compile(r'地下(?=\d+樓)')
@@ -543,7 +544,9 @@ class Directory:
         row = self.cur.fetchone()
         return row and row[0] or None
 
-    NEIGHBORHOOD_NO_RE = re.compile(r'[\d一二三四五六七八九十]+')
+    # the number of a 鄰, which may follow a village written without its 村 or
+    # 里, e.g., 達卡努瓦3鄰
+    NEIGHBORHOOD_NO_RE = re.compile(r'[\d一二三四五六七八九十]+$')
 
     def get_unnumbered_lane_tokens_list(self, tokens):
         '''List the tokens with a numbered lane name which isn't in the
@@ -602,12 +605,13 @@ class Directory:
         tokens = Directory.rejoin_village(Address.tokenize(addr_str))
 
         # The 鄰 is never a part of the head address, but the 村 or 里 may be,
-        # e.g., 通南里中山路.
+        # e.g., 通南里中山路. A village written without its 村 or 里 sticks to
+        # the 鄰, e.g., 達卡努瓦3鄰, and is dropped with it.
         tokens = [
             token for token in tokens
             if not (
                 token[Address.UNIT] == '鄰' and
-                Directory.NEIGHBORHOOD_NO_RE.fullmatch(token[Address.NAME])
+                Directory.NEIGHBORHOOD_NO_RE.search(token[Address.NAME])
             )
         ]
 

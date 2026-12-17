@@ -1057,6 +1057,35 @@ def test_find_variants_of_instead_32():
     finally:
         dir_.close()
 
+def test_find_variants_of_kaohsiung():
+
+    # 磘 is written as 嗂 or 窯 in the file, 碱 as 鹼 and 寳 as 寶
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+832013,高雄市,林園區,頂嗂溝,全
+832099,高雄市,林園區,其他路,全
+557007,南投縣,竹山鎮,回嗂新村,全
+557099,南投縣,竹山鎮,其他路,全
+830045,高雄市,鳳山區,武營路台鹼新村,全
+830099,高雄市,鳳山區,其他路,全
+845053,高雄市,內門區,寶林,全
+845099,高雄市,內門區,其他路,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('高雄市林園區廣應里30鄰頂磘溝119巷57弄12之2號') == '832013'
+        assert dir_.find('高雄市林園區頂嗂溝119巷57弄12之2號') == '832013'
+        assert dir_.find('高雄市林園區頂窯溝119巷57弄12之2號') == '832013'
+        assert dir_.find('南投縣竹山鎮硘磘新村1號') == '557007'
+        assert dir_.find('830高雄市鳳山區武漢里6鄰武營路台碱新村3巷4之3號') == '830045'
+        assert dir_.find('高雄市鳳山區武營路台鹼新村3巷4之3號') == '830045'
+        assert dir_.find('8450高雄市內門區永富里8鄰寳林1之11號') == '845053'
+        assert dir_.find('高雄市內門區永富里8鄰寶林1之11號') == '845053'
+    finally:
+        dir_.close()
+
 def test_find_variant_ke():
 
     # 壳 is written as 殼 by the post office
@@ -1206,6 +1235,29 @@ def test_find_named_part_not_within_subno_rule():
     finally:
         dir_.close()
 
+def test_find_village_without_li():
+
+    # A village written without its 里 sticks to the 鄰, e.g., 達卡努瓦3鄰
+    # is tokenized as 達卡努瓦3 and 鄰; it is dropped as a 鄰.
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+849001,高雄市,那瑪夏區,秀嶺巷,全
+849002,高雄市,那瑪夏區,其他路,全
+435059,臺中市,梧棲區,梧棲路德鄰巷,全
+435099,臺中市,梧棲區,其他路,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('高雄市那瑪夏區達卡努瓦3鄰秀嶺巷209之8號') == '849001'
+        assert dir_.find('高雄市那瑪夏區達卡努瓦三鄰秀嶺巷209之8號') == '849001'
+        assert dir_.find('高雄市那瑪夏區達卡努瓦里3鄰秀嶺巷209之8號') == '849001'
+        # 德鄰巷 isn't a 鄰
+        assert dir_.find('臺中市梧棲區梧棲路德鄰巷1號') == '435059'
+    finally:
+        dir_.close()
+
 def test_find_village_name_with_unit_char():
 
     # The 街 of 頂街里 is a unit char, so 頂街里 is tokenized as 頂街 and
@@ -1232,8 +1284,12 @@ def test_address_normalize_leading_zipcode():
 
     # a ZIP code written before the address is dropped
     assert Address.normalize('116臺北市文山區下崙路33巷8號') == '臺北市文山區下崙路33巷8號'
+    assert Address.normalize('1臺北市文山區') == '臺北市文山區'
+    assert Address.normalize('11臺北市文山區') == '臺北市文山區'
+    assert Address.normalize('1160臺北市文山區') == '臺北市文山區'
     assert Address.normalize('11601臺北市文山區') == '臺北市文山區'
     assert Address.normalize('116006臺北市文山區') == '臺北市文山區'
+    assert Address.normalize('1160061臺北市文山區') == '臺北市文山區'
     assert Address.normalize('１１６ 台北市文山區') == '臺北市文山區'
     # the address without a ZIP code is unchanged
     assert Address.normalize('臺北市文山區下崙路33巷8號') == '臺北市文山區下崙路33巷8號'
@@ -1254,8 +1310,11 @@ def test_find_leading_zipcode():
 
     try:
         assert dir_.find('116臺北市文山區下崙路33巷8號') == '116006'
+        assert dir_.find('11臺北市文山區下崙路33巷8號') == '116006'
+        assert dir_.find('1160臺北市文山區下崙路33巷8號') == '116006'
         assert dir_.find('11600臺北市文山區下崙路33巷8號') == '116006'
         assert dir_.find('116006臺北市文山區下崙路33巷8號') == '116006'
+        assert dir_.find('11600612臺北市文山區下崙路33巷8號') == '116006'
         assert dir_.find('116 台北市文山區下崙路33巷8號') == '116006'
         assert dir_.find('臺北市文山區下崙路33巷8號') == '116006'
     finally:
