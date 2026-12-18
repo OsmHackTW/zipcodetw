@@ -655,26 +655,61 @@ class Directory:
 
         return tokens_list
 
+    # The longest village has 5 chars with its 村 or 里, e.g., 達卡努瓦里.
+    MAX_VILLAGE_LEN = 5
+
     @staticmethod
     def rejoin_village(tokens):
-        '''Rejoin a village whose name ends with a unit char, e.g., 頂街里,
-        which is tokenized as 頂街 and 里...; it comes right after the
-        district, e.g., 大肚區頂街里1鄰.'''
+        '''Rejoin a village whose name contains a unit char, e.g., 頂街里 or
+        大里里, which is tokenized as 頂街 or 大里 and 里...; it comes right
+        after the district, e.g., 大肚區頂街里1鄰.
+
+        A village has at least 3 chars with its 村 or 里, except 東村 and
+        西村, so 大里 isn't one but 仕和里 of 仕和里里林西路 is.'''
 
         for k in range(2, min(len(tokens), 4)):
             district, village, rest = tokens[k-2], tokens[k-1], tokens[k]
-            if (
+            if not (
                 district[Address.UNIT] in ('鄉', '鎮', '市', '區') and
-                village[Address.NAME] and
-                village[Address.UNIT] in ('街', '路', '段', '巷', '弄') and
-                rest[Address.NAME][:1] in ('村', '里')
+                village[Address.NAME]
             ):
-                return (
-                    tokens[:k-1]+
-                    [('', '', village[Address.NAME]+village[Address.UNIT], rest[Address.NAME][0])]+
-                    Address.TOKEN_RE.findall(rest[Address.NAME][1:]+rest[Address.UNIT])+
-                    tokens[k+1:]
+                continue
+
+            is_too_short = (
+                village[Address.UNIT] in ('村', '里') and
+                len(village[Address.NAME]) == 1
+            )
+            village_str = ''.join(village)
+            rest_str = ''.join(''.join(token) for token in tokens[k:])
+
+            if (
+                # e.g., 頂街 and 里1鄰, or 大里 and 里1鄰
+                rest[Address.NAME][:1] in ('村', '里') and (
+                    is_too_short or
+                    village[Address.UNIT] in ('街', '路', '段', '巷', '弄', '鄉', '鎮', '市')
                 )
+            ):
+                len_rest_of_village = 1
+            elif (
+                # e.g., 五里 and 林里, but not 大里 and 路中里 of 大里路中里巷
+                is_too_short and
+                village_str not in ('東村', '西村') and
+                rest[Address.UNIT] in ('村', '里') and
+                rest[Address.NAME][:1] not in tuple('街路段巷弄')
+            ):
+                len_rest_of_village = len(''.join(rest))
+            else:
+                continue
+
+            village_str += rest_str[:len_rest_of_village]
+            if len(village_str) > Directory.MAX_VILLAGE_LEN:
+                continue
+
+            return (
+                tokens[:k-1]+
+                [('', '', village_str[:-1], village_str[-1])]+
+                Address.TOKEN_RE.findall(rest_str[len_rest_of_village:])
+            )
 
         return tokens
 

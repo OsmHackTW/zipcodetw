@@ -97,6 +97,8 @@ def test_address_tokenize_every_area_name():
     for name in sorted({name for row in rows for name in row[1:3]}):
         tokens = Address.tokenize(name)
         assert len(tokens) == 1, (name, tokens)
+        # only 東, 西, 南, 北 and 中區 have a name of one char (issue #6)
+        assert len(tokens[0][Address.NAME]) >= 2 or name in ('東區', '西區', '南區', '北區', '中區')
 
 def test_address_flat():
 
@@ -1472,6 +1474,51 @@ def test_find_village_name_with_unit_char():
         assert dir_.find('臺中市大肚區頂街里福利路250號') == '432001'
         # 村頭巷 after a road isn't a village
         assert dir_.find('彰化縣溪州鄉民生路一段村頭巷1號') == '523002'
+    finally:
+        dir_.close()
+
+def test_rejoin_village_by_name_length():
+
+    # A village has at least 3 chars with its 村 or 里, except 東村 and 西村,
+    # and at most 5 chars (issue #6).
+
+    def rejoin(addr_str):
+        return [''.join(token) for token in Directory.rejoin_village(Address.tokenize(addr_str))]
+
+    # 大里 is too short for a village, so it is 大里里
+    assert rejoin('臺中市大里區大里里6鄰中興路二段1號') == ['臺中市', '大里區', '大里里', '6鄰', '中興路', '2段', '1號']
+    assert rejoin('臺南市新市區新市里中山路1號') == ['臺南市', '新市區', '新市里', '中山路', '1號']
+    assert rejoin('大里區大里里中興路1號') == ['大里區', '大里里', '中興路', '1號']
+    assert rejoin('高雄市橋頭區五里林里1鄰1號') == ['高雄市', '橋頭區', '五里林里', '1鄰', '1號']
+    # 仕和里 is long enough, so the 里 after it is of the road
+    assert rejoin('高雄市橋頭區仕和里里林西路1號') == ['高雄市', '橋頭區', '仕和里', '里林西路', '1號']
+    assert rejoin('臺中市大里區大里里里仁路1號') == ['臺中市', '大里區', '大里里', '里仁路', '1號']
+    # 東村 is a village
+    assert rejoin('苗栗縣南庄鄉東村1鄰東江1號')[2:4] == ['東村', '1鄰']
+    # a road isn't a village
+    for addr_str in ('臺中市大里區大里路中里巷1號', '臺中市東區大里街1號'):
+        assert rejoin(addr_str) == [''.join(token) for token in Address.tokenize(addr_str)]
+
+def test_find_village_by_name_length():
+
+    # confirmed against Chunghwa Post's API
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+412002,臺中市,大里區,中興路二段,全
+412099,臺中市,大里區,其他路,全
+744002,臺南市,新市區,中山路,全
+744009,臺南市,新市區,中正路,全
+825004,高雄市,橋頭區,里林西路,全
+825099,高雄市,橋頭區,其他路,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('臺中市大里區大里里中興路二段1號') == '412002'
+        assert dir_.find('臺南市新市區新市里中山路1號') == '744002'
+        assert dir_.find('臺南市新市區新市里1鄰中正路100號') == '744009'
+        assert dir_.find('高雄市橋頭區仕和里里林西路1號') == '825004'
     finally:
         dir_.close()
 
