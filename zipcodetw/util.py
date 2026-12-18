@@ -151,6 +151,17 @@ class Address:
     # because 之2 may be a sub-number or a floor
     SUBNO_AFTER_NO_RE = re.compile(r'(\d+)號((?:之\d+)+)(?![\d樓])')
 
+    # 0 may be written as a letter, e.g., 45Ｏ巷
+    ZERO_LETTER_RE = re.compile(r'(?<=\d)[OＯ]+')
+
+    # 第 before a house number, e.g., 第34號 but not 第31號碼頭, and 之 without
+    # a number, e.g., 401之號
+    MALFORMED_NO_RE = re.compile(r'第(?=\d+(?:之\d+)*號(?:地下|\d|$))|(?<=\d)之(?=號)')
+
+    # the old address of a county repeated in the new one, e.g.,
+    # 小林里8鄰高雄縣甲仙鄉小林村8鄰
+    REPEATED_AREA_RE = re.compile(r'(?<=[村里鄰])\D\D縣\D{1,3}?[鄉鎮市](?:\D{1,4}?[村里])?')
+
     # a number written before the address is dropped, whatever its length,
     # e.g., the ZIP code of 116臺北市 or the truncated one of 8450高雄市; a
     # number of the address, e.g., 271號, isn't one
@@ -194,7 +205,10 @@ class Address:
             return ''
 
         s = Address.TO_REPLACE_RE.sub(replace, s)
+        s = Address.ZERO_LETTER_RE.sub(lambda m: '0'*len(m.group()), s)
         s = Address.LEADING_ZIPCODE_RE.sub('', s)
+        s = Address.REPEATED_AREA_RE.sub('', s)
+        s = Address.MALFORMED_NO_RE.sub('', s)
         s = Address.TEMPORARY_NO_RE.sub('', s)
         s = Address.ATTACHED_NO_RE.sub('之', s)
         s = Address.SUBNO_AFTER_NO_RE.sub(r'\1\2號', s)
@@ -768,6 +782,14 @@ class Directory:
                 if len(unnumbered_zipcode) > len(zipcode):
                     zipcode = unnumbered_zipcode
 
+        # A road which isn't in the directory may be misspelled, e.g., 鎮東2巷
+        # is 鎮東路2巷.
+        if len(zipcode) < 6:
+            for respelled_tokens in self.get_respelled_road_tokens_list(tokens):
+                respelled_zipcode = self.find_tokens(respelled_tokens)
+                if len(respelled_zipcode) > len(zipcode):
+                    zipcode = respelled_zipcode
+
         # A number right after a place which isn't in the directory, e.g., the
         # old address 玉庫106號, may be within the road of the same name.
         if len(zipcode) < 6:
@@ -776,6 +798,56 @@ class Directory:
                 zipcode = road_zipcode
 
         return zipcode
+
+    def get_respelled_road_tokens_list(self, tokens):
+        '''List the tokens with a road which isn't in the directory turned
+        into the one which is:
+
+        - the 路 before a lane is omitted, e.g., 鎮東2巷 is 鎮東路2巷, and
+          松埔南巷 is 松埔路南巷;
+        - the 路 and 街 of a numbered road are confused, e.g., 綏遠2路 is
+          綏遠2街. A road without a number, e.g., 苓中街, is left alone; the
+          post office doesn't take it as 苓中路.
+
+        The 村 or 里 before the road is dropped.'''
+
+        tokens_list = []
+        for k, token in enumerate(tokens):
+            name, unit = token[Address.NAME], token[Address.UNIT]
+            next_token = tokens[k+1] if k+1 < len(tokens) else ('', '', '', '')
+            if not name:
+                continue
+
+            len_road = 1
+            if not unit and next_token[Address.NO] and next_token[Address.UNIT] == '巷':
+                # the lane itself is in the directory, e.g., 復興3巷
+                len_road = 2
+                road_tokens = [('', '', name, '路')]
+                rest_tokens = tokens[k+1:]
+            elif unit == '巷' and len(name) > 2 and name[-1] in '東西南北':
+                road_tokens = [('', '', name[:-1], '路'), ('', '', name[-1], '巷')]
+                rest_tokens = tokens[k+1:]
+            elif unit in ('路', '街') and name[-1].isdigit():
+                road_tokens = [('', '', name, '街' if unit == '路' else '路')]
+                rest_tokens = tokens[k+1:]
+            else:
+                continue
+
+            area_tokens = [t for t in tokens[:k] if t[Address.UNIT] not in ('村', '里')]
+
+            def is_in_directory(road_tokens):
+                return bool(self.get_rule_str_zipcode_pairs(
+                    ''.join(''.join(t) for t in area_tokens+road_tokens)
+                ))
+
+            if (
+                is_in_directory(road_tokens) and
+                not is_in_directory(tokens[k:k+1]) and
+                not is_in_directory(tokens[k:k+len_road])
+            ):
+                tokens_list.append(area_tokens+road_tokens+rest_tokens)
+
+        return tokens_list
 
     # the units of a road named after a place, e.g., 玉庫路 of 玉庫
     ROAD_OF_PLACE_UNITS = ('路', '街')
@@ -827,9 +899,25 @@ class Directory:
         if len_head_tokens >= len(addr) or addr.parse(len_head_tokens) != (0, 0):
             return None
 
+        rule_zipcode_pairs = [
+            (Rule(rule_str, head_addr_str), zipcode) for rule_str, zipcode in rzpairs
+        ]
+
+        # 全 covers what the other rules, which are about the numbers, don't,
+        # e.g., 球場路文中巷 is within 球場路全, not 球場路單185號至199號.
+        whole_zipcodes = {
+            zipcode for rule, zipcode in rule_zipcode_pairs
+            if (
+                rule.rule_tokens == {'全'} and
+                rule.floor_range is None and
+                rule.get_last_pos() == len_head_tokens-1
+            )
+        }
+        if len(whole_zipcodes) == 1:
+            return whole_zipcodes.pop()
+
         common_zipcode = None
-        for rule_str, zipcode in rzpairs:
-            rule = Rule(rule_str, head_addr_str)
+        for rule, zipcode in rule_zipcode_pairs:
             # A rule of a number, e.g., 60號 or 1附號, is of a building or so;
             # it doesn't cover a named part.
             if (
