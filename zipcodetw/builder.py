@@ -1,23 +1,29 @@
 #!/usr/bin/env python
 
 import sys
-from . import _chp_csv_path, _db_path
+from . import _chp_csv_path, _db_path, _supplement_csv_path
 from .util import Directory
 
 def build(chp_csv_path=None, db_path=None):
 
     # use default path if either path is not given.
 
+    # The supplement is only for the default CSV, and goes after it, so the
+    # rules of the post office go first.
+
     if chp_csv_path is None:
-        chp_csv_path = _chp_csv_path
+        csv_paths = [_chp_csv_path, _supplement_csv_path]
+    else:
+        csv_paths = [chp_csv_path]
     if db_path is None:
         db_path = _db_path
 
     # build the index
 
     dir_ = Directory(db_path)
-    with open(chp_csv_path, encoding='utf-8', newline='') as csv_f:
-        dir_.load_chp_csv(csv_f)
+    for csv_path in csv_paths:
+        with open(csv_path, encoding='utf-8', newline='') as csv_f:
+            dir_.load_chp_csv(csv_f)
 
 def build_cmd(chp_csv_path=None, db_path=None):
     '''Build a ZIP code index by the CSV from Chunghwa Post.

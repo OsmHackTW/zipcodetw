@@ -66,6 +66,9 @@ Data
 The ZIP code directory is provided by Chunghwa Post, and is available from:
 http://www.post.gov.tw/post/internet/Download/all_list.jsp?ID=2201#dl_txt_s_A0206
 
+The rules which the directory lacks, but Chunghwa Post's Web API knows, are in
+``zipcodetw/2606_01_supplement.csv``.
+
 Changelog
 ---------
 
@@ -96,6 +99,8 @@ v0.7.0
 14. The variant characters are now maintained in ``zipcodetw/variants.csv``,
     and 脚, 舘, 双, 峯, 塩, 鷄 and 竂 were added.
 15. Added ``Directory.close`` for the ``keep_alive`` connection.
+16. Added ``zipcodetw/2606_01_supplement.csv``, the rules which the CSV of
+    Chunghwa Post lacks.
 
 v0.6.5
 ~~~~~~

@@ -1279,6 +1279,61 @@ def test_find_misspelled_road_of_kaohsiung():
     finally:
         dir_.close()
 
+def test_supplement_csv():
+
+    # The supplement has the rules which the CSV of Chunghwa Post lacks but its
+    # API knows (issue #6). The unresolved list has the answers of the API.
+
+    import csv
+    from zipcodetw import _chp_csv_path, _supplement_csv_path
+
+    with open(_chp_csv_path, encoding='utf-8', newline='') as f:
+        header, *rows = csv.reader(f)
+    with open(_supplement_csv_path, encoding='utf-8', newline='') as f:
+        supplement_header, *supplement_rows = csv.reader(f)
+
+    assert supplement_header == header
+    assert supplement_rows
+
+    def to_lines(rows):
+        f = io.StringIO()
+        csv.writer(f).writerows([header, *rows])
+        return io.StringIO(f.getvalue())
+
+    cities = {row[1] for row in supplement_rows}
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(to_lines(row for row in rows if row[1] in cities))
+
+    list_path = Path(__file__).parent/'verified data'/'Kaohsiung_unresolved.txt'
+    if not list_path.exists():
+        pytest.skip('needs the unresolved list')
+    answers = [
+        line.split('\t') for line in list_path.read_text(encoding='utf-8').splitlines()
+        if '\t' in line and not line.startswith('#')
+    ]
+
+    try:
+        # drop a rule of the supplement once the CSV covers it
+        for addr_str, _, _ in answers:
+            assert len(dir_.find(addr_str)) < 6, addr_str
+
+        dir_.load_chp_csv(to_lines(supplement_rows))
+
+        for addr_str, _, post_zipcode in answers:
+            zipcode = dir_.find(addr_str)
+            if len(post_zipcode) == 6:
+                assert zipcode == post_zipcode, addr_str
+            else:
+                assert len(zipcode) < 6, addr_str
+
+        # the rules only cover the floors which the API knows
+        assert dir_.find('高雄市鳳山區四維街146號3樓') == '830695'
+        assert len(dir_.find('高雄市楠梓區創新路886號6樓')) < 6
+        # the rules of the CSV are unchanged
+        assert dir_.find('高雄市鳳山區中山東路90巷16號') == '830661'
+    finally:
+        dir_.close()
+
 def test_find_variant_ke():
 
     # 壳 is written as 殼 by the post office
