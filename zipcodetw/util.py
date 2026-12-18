@@ -12,9 +12,12 @@ _variants_csv_path = join(dirname(__file__), 'variants.csv')
 _VARIANT_RESERVED_CHARS = ' 　,，~-０１２３４５６７８９一二三四五六七八九十'
 
 def load_variants_csv(variants_csv_lines):
-    '''Load the variant-to-standard map, e.g., 台 to 臺, from the lines of
-    a CSV whose columns are ``variant``, ``standard`` and an optional
-    ``note``.'''
+    '''Load the variant-to-standard maps, e.g., 台 to 臺, from the lines of
+    a CSV whose columns are ``variant``, ``standard``, an optional ``note``
+    and an optional ``area``.
+
+    It returns a dict of the maps by area. The map of '' is for everywhere,
+    and the one of a district, e.g., 岡山區, overrides it there.'''
 
     rows_iter = csv.reader(variants_csv_lines)
 
@@ -22,33 +25,47 @@ def load_variants_csv(variants_csv_lines):
     if header is None or header[:2] != ['variant', 'standard']:
         raise ValueError(f'line 1: bad variant header: {header!r}')
 
-    variant_standard_map = {}
+    area_variants_map = {'': {}}
     for line_no, row in enumerate(rows_iter, 2):
 
         if not row:
             continue
 
-        if len(row) not in (2, 3) or not row[0] or not row[1] or row[0] == row[1]:
+        if len(row) not in (2, 3, 4) or not row[0] or not row[1] or row[0] == row[1]:
             raise ValueError(f'line {line_no}: bad variant row: {row!r}')
 
         variant, standard = row[:2]
         if any(c in _VARIANT_RESERVED_CHARS for c in variant):
             raise ValueError(f'line {line_no}: reserved char in variant: {variant!r}')
 
+        area = row[3] if len(row) == 4 else ''
+        if area and area[-1] not in '鄉鎮市區':
+            raise ValueError(f'line {line_no}: bad area: {area!r}')
+
+        variant_standard_map = area_variants_map.setdefault(area, {})
         if variant in variant_standard_map:
             raise ValueError(f'line {line_no}: duplicate variant: {variant!r}')
 
         variant_standard_map[variant] = standard
 
-    # a standard form must not be replaced again
-    for variant, standard in variant_standard_map.items():
-        if any(v in standard for v in variant_standard_map):
-            raise ValueError(f'the standard of {variant!r} has a variant: {standard!r}')
+    everywhere_map = area_variants_map['']
+    for area, variant_standard_map in area_variants_map.items():
+        for variant, standard in variant_standard_map.items():
 
-    return variant_standard_map
+            if variant not in everywhere_map:
+                raise ValueError(f'{variant!r} of {area} is not a variant of everywhere')
+
+            # a standard form must not be replaced again
+            if any(v in standard for v in everywhere_map):
+                raise ValueError(f'the standard of {variant!r} has a variant: {standard!r}')
+
+    return area_variants_map
 
 with open(_variants_csv_path, encoding='utf-8-sig', newline='') as _variants_csv_f:
-    _variant_standard_map = load_variants_csv(_variants_csv_f)
+    _area_variants_map = load_variants_csv(_variants_csv_f)
+
+# the map of everywhere, and the ones which override it in an area
+_variant_standard_map = _area_variants_map.pop('')
 
 class Address:
 
@@ -109,6 +126,8 @@ class Address:
         (?=[段路街巷弄號樓])
     ''', re.X)
 
+    SEPARATOR_RE = re.compile('[ 　,，]')
+
     # the strs matched but not in here will be removed
     TO_REPLACE_MAP = {
         **_variant_standard_map,
@@ -146,9 +165,19 @@ class Address:
         if isinstance(s, bytes):
             s = s.decode('utf-8')
 
+        # e.g., 畓 is 隙 in 岡山區, but 沓 elsewhere
+        area_variant_standard_map = {}
+        compact_s = Address.SEPARATOR_RE.sub('', s)
+        for area, variant_standard_map in _area_variants_map.items():
+            if area in compact_s:
+                area_variant_standard_map.update(variant_standard_map)
+
         def replace(m):
 
             found = m.group()
+
+            if found in area_variant_standard_map:
+                return area_variant_standard_map[found]
 
             if found in Address.TO_REPLACE_MAP:
                 return Address.TO_REPLACE_MAP[found]

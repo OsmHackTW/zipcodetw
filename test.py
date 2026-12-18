@@ -869,9 +869,15 @@ def test_load_variants_csv():
 
 槺榔,康榔,後龍鎮槺榔二街
 '''))
-    assert variant_standard_map == {'台': '臺', '脚': '腳', '槺榔': '康榔'}
+    assert variant_standard_map == {'': {'台': '臺', '脚': '腳', '槺榔': '康榔'}}
 
-    assert load_variants_csv(io.StringIO('variant,standard,note\n')) == {}
+    assert load_variants_csv(io.StringIO('variant,standard,note\n')) == {'': {}}
+
+    # a variant may have another standard in an area
+    assert load_variants_csv(io.StringIO('''variant,standard,note,area
+畓,隙,山畓路,岡山區
+畓,沓
+''')) == {'': {'畓': '沓'}, '岡山區': {'畓': '隙'}}
 
     for bad_csv in [
         # no header
@@ -889,6 +895,13 @@ def test_load_variants_csv():
         'variant,standard,note\n台,臺,台北市,extra\n',
         # duplicate
         'variant,standard,note\n台,臺\n台,颱\n',
+        'variant,standard,note,area\n畓,沓\n畓,隙,,岡山區\n畓,田,,岡山區\n',
+        # not an area
+        'variant,standard,note,area\n畓,沓\n畓,隙,,岡山\n',
+        # an area only overrides a variant of everywhere
+        'variant,standard,note,area\n畓,隙,,岡山區\n',
+        # the standard of an area is a variant, too
+        'variant,standard,note,area\n台,臺\n畓,沓\n畓,台,,岡山區\n',
         # the standard is a variant, too
         'variant,standard,note\n台,臺\n臺,台\n',
         'variant,standard,note\n舘,館\n館前,舘前\n',
@@ -907,9 +920,10 @@ def test_variants_csv():
     with open(_variants_csv_path, encoding='utf-8', newline='') as f:
         variant_standard_map = load_variants_csv(f)
 
-    assert variant_standard_map['台'] == '臺'
-    for variant, standard in variant_standard_map.items():
-        assert Address.normalize(variant) == standard
+    assert variant_standard_map['']['台'] == '臺'
+    for area, area_variant_standard_map in variant_standard_map.items():
+        for variant, standard in area_variant_standard_map.items():
+            assert Address.normalize(area+variant) == area+standard
 
 def test_find_variants():
 
@@ -1142,6 +1156,32 @@ def test_find_variants_of_kaohsiung():
         assert dir_.find('高雄市那瑪夏區南沙魯里6鄰鍚安山36號') == '849001'
         assert dir_.find('高雄市三民區德西里3鄰中華横巷35號') == '807004'
         assert dir_.find('高雄市橋頭區頂鹽里1鄰北堺西路10號') == '825007'
+    finally:
+        dir_.close()
+
+def test_find_variants_of_area():
+
+    # 畓 is 隙 in 岡山區 but 沓 in 小港區, and 畑 is 田 in 山霸畑路 but 煙
+    # elsewhere; confirmed against Chunghwa Post's API (issue #6)
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+812017,高雄市,小港區,山沓路,全
+812099,高雄市,小港區,其他路,全
+820104,高雄市,岡山區,山隙路,全
+820099,高雄市,岡山區,其他路,全
+827011,高雄市,彌陀區,山霸田路,全
+827099,高雄市,彌陀區,其他路,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('820高雄市岡山區三和里5鄰山畓路105巷20號') == '820104'
+        assert dir_.find('高雄市 岡山 區 山畓路 49之1號') == '820104'
+        assert dir_.find('高雄市岡山區山隙路49之1號') == '820104'
+        assert dir_.find('高雄市小港區山明里11鄰山畓路28號') == '812017'
+        assert dir_.find('8270高雄市彌陀區鹽埕里24鄰山霸畑路77巷81之7號') == '827011'
+        assert Address.normalize('平畑') == '平煙'
     finally:
         dir_.close()
 
