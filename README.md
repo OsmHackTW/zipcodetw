@@ -5,8 +5,8 @@ This package lets you find ZIP code by address in Taiwan.
 The main features:
 
 1. Fast. It builds ZIP code index by tokenization.
-2. Gradual. It returns partial ZIP code rather than noting when address is not
-   detailed enoguh.
+2. Gradual. It returns partial ZIP code rather than nothing when address is not
+   detailed enough.
 3. Stand-alone. It depends on nothing.
 
 ## Usage
@@ -59,7 +59,7 @@ $ python -m zipcodetw.builder
 ## Data
 
 The ZIP code directory is provided by Chunghwa Post, and is available from:
-<http://www.post.gov.tw/post/internet/Download/all_list.jsp?ID=2201#dl_txt_s_A0206>
+<https://www.post.gov.tw/post/internet/Download/index.jsp?ID=220306>
 
 The rules which the directory lacks, but Chunghwa Post's Web API knows, are in
 `zipcodetw/2606_01_supplement.csv`. The directory gives several ZIP codes to
