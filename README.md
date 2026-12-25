@@ -64,7 +64,8 @@ The ZIP code directory is provided by Chunghwa Post, and is available from:
 The rules which the directory lacks, but Chunghwa Post's Web API knows, are in
 `zipcodetw/2606_01_supplement.csv`. The directory gives several ZIP codes to
 some of its rules; the ones of a range or a whole road are chosen by the API in
-`zipcodetw/2606_01_overrides.csv`.
+`zipcodetw/2606_01_overrides.csv`. See [zipcodetw/README.md](zipcodetw/README.md)
+(in Chinese) for how these files work together.
 
 ## Changelog
 
