@@ -25,7 +25,7 @@ Find ZIP code gradually:
     >>> zipcodetw.find('臺北市信義區市府路')
     '110'
     >>> zipcodetw.find('臺北市信義區市府路1號')
-    '11008'
+    '110204'
 
 After v0.3, you even can find ZIP code like:
 
@@ -36,7 +36,7 @@ After v0.3, you even can find ZIP code like:
     >>> zipcodetw.find('秀山街')
     ''
     >>> zipcodetw.find('台北市秀山街')
-    '10042'
+    '100005'
 
 Installation
 ------------
@@ -103,6 +103,8 @@ v0.7.0
 15. Added ``Directory.close`` for the ``keep_alive`` connection.
 16. Added ``zipcodetw/2606_01_supplement.csv``, the rules which the CSV of
     Chunghwa Post lacks.
+17. Added ``zipcodetw/2606_01_overrides.csv``, the ZIP codes of the rules
+    which the CSV of Chunghwa Post gives several to.
 
 v0.6.5
 ~~~~~~

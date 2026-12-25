@@ -15,7 +15,8 @@ def about():
 
 @app.route('/api/find')
 def api_find():
-    return jsonify(result=zipcodetw.find(request.values.get('address')))
+    return jsonify(result=zipcodetw.find(request.values.get('address', '')))
 
 if __name__ == '__main__':
-    app.run(debug=True)
+    # FLASK_DEBUG=1 turns the debug mode on; don't do it on a public server
+    app.run()

@@ -2317,3 +2317,47 @@ def test_chp_api_load_config(tmp_path, monkeypatch):
     # the environment wins over the .env
     monkeypatch.setenv('CHP_API_KEY', 'from-env')
     assert chp_api.load_config(env_path).key == 'from-env'
+
+def run_web_server(monkeypatch, run_name):
+    '''Run the script of the web demo without listening, and return its globals
+    and the arguments of Flask.run.'''
+
+    flask = pytest.importorskip('flask')
+    import runpy
+
+    run_args = []
+    monkeypatch.setattr(flask.Flask, 'run', lambda self, *args, **kargs: run_args.append((args, kargs)))
+    path = Path(__file__).parent/'web'/'zipcodetw_server.py'
+
+    return runpy.run_path(str(path), run_name=run_name), run_args
+
+def test_web_api_find(monkeypatch):
+
+    import zipcodetw
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+110204,臺北市,信義區,市府路,1號''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+    monkeypatch.setattr(zipcodetw, 'find', dir_.find)
+
+    try:
+        client = run_web_server(monkeypatch, 'zipcodetw_server')[0]['app'].test_client()
+        response = client.get('/api/find', query_string={'address': '臺北市信義區市府路1號'})
+        assert response.get_json() == {'result': '110204'}
+        # without an address, it is the same as an empty one
+        for query_string in ({}, {'address': ''}):
+            response = client.get('/api/find', query_string=query_string)
+            assert response.status_code == 200
+            assert response.get_json() == {'result': ''}
+    finally:
+        dir_.close()
+
+def test_web_server_not_in_debug_mode(monkeypatch):
+
+    # the debugger of Flask lets anyone who reaches it run code
+    _, run_args = run_web_server(monkeypatch, '__main__')
+    assert len(run_args) == 1
+    args, kargs = run_args[0]
+    assert len(args) < 3 and not kargs.get('debug')
