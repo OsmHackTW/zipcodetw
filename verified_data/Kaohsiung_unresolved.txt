@@ -1,5 +1,5 @@
 # 高雄市門牌查不到完整 6 碼的 279 筆（zipcodetw e93d1dc，CSV v2606.01）
-# 來源：verified data/Kaohsiung.txt；欄位以 Tab 分隔：地址、zipcodetw 結果、郵局 API 結果
+# 來源：verified_data/Kaohsiung.txt；欄位以 Tab 分隔：地址、zipcodetw 結果、郵局 API 結果
 # 郵局結果皆為逐筆查詢
 
 [第一組] 郵局查得到 6 碼，但 CSV 沒有對應規則：205 筆

@@ -1377,7 +1377,7 @@ def test_supplement_csv():
         ('南投縣集集鎮初中四街35號', '552', '552004'),
     ]
 
-    list_path = Path(__file__).parent/'verified data'/'Kaohsiung_unresolved.txt'
+    list_path = Path(__file__).parent/'verified_data'/'Kaohsiung_unresolved.txt'
     if not list_path.exists():
         pytest.skip('needs the unresolved list')
     answers = [
