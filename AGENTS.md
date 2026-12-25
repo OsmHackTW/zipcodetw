@@ -8,7 +8,7 @@ This file provides guidance to AI coding agents when working with code in this r
 
 ## Commands
 
-There is no `requirements.txt`, lint config, or test config. The package is Python 3 only (`python_requires = '>=3.13'` in `setup.py`) and has no runtime dependencies; tests need `pytest`, the web demo needs `flask`. `Pipfile` and `Pipfile.lock` are stale: they still pin `six`, `unicodecsv` and Python 3.7.
+There is no `requirements.txt`, lint config, or test config. The package is Python 3 only (`python_requires = '>=3.13'` in `setup.py`) and has no runtime dependencies; tests need `pytest`, the web demo needs `flask` (the extras `test` and `web` in `setup.py`; `test` has everything that no test is skipped for).
 
 ```bash
 # Build the SQLite index (required before zipcodetw.find works from source; ~2s, ~27MB)
@@ -35,7 +35,7 @@ python scripts/chp_api.py 臺北市大安區金山南路2段2號
 
 `scripts/chp_api.py` is a client of Chunghwa Post's Web API (https://nsda.post.gov.tw/Frontend/WebAPIService/): `get_post_addr_no` (`GetPostAddrNo`, by address) and `get_post_addr` (`GetPostAddr`, by address code). As the post office's guide does, it POSTs with every parameter, `APIKey` included, in the query string, and reads `{status, message, result}`; anything but `status == 'OK'` raises `ChpApiError`, whose message never has the key. The key is only for a member and is bound to the registered IP. Its settings (`CHP_API_KEY`; optional `CHP_API_URL`, the base URL shared by both actions (`…/Api/OpenAPI`, the default; the script adds `/GetPostAddrNo` or `/GetPostAddr`), which may also be an action's URL, and `CHP_API_TIMEOUT`) are read from the environment or from `.env` at the repo root (gitignored; `.env.example` lists them); a variable already in the environment wins. It uses only the standard library for HTTP and is a separate script so the library keeps no runtime dependency. Its tests use a fake `urlopen` and never call the API; the `load_config` test is skipped without `python-dotenv`, and the tests of the web demo without `flask`.
 
-All tests pass under pytest with warnings treated as errors (`python -W error -m pytest test.py -W error`). `.travis.yml` is stale: it runs `nosetests`, installs from a nonexistent `requirements.txt`, and lists Python 2.6 to 3.6.
+All tests pass under pytest with warnings treated as errors (`python -W error -m pytest test.py -W error`). `.github/workflows/test.yml` runs them so on Python 3.13 to 3.15 for every push and pull request, and checks that the installed package has the index.
 
 ## Architecture
 
@@ -66,4 +66,3 @@ Five fallbacks cover roads that aren't in the directory (issues #5 and #6). If a
 - The `.db` is never committed or shipped in the sdist (`MANIFEST.in` excludes it); `setup.py` overrides the `build_py` command to build it when the package is built (pip installs from a wheel and never runs `install`, so hooking `install` does not work). `setup.py` imports `zipcodetw.builder` at module level, so it must be run from the repo root.
 - Updating the data means adding the new CSV, its supplement and its overrides (recheck the rules of the old ones), updating the four filenames in `zipcodetw/__init__.py`, and bumping `version` in `setup.py` and the changelog in `README.rst`. `scripts/dbf_tmp.py` is a one-off converter from the post office's DBF dump to CSV.
 - `zipcodetw/variants.csv` (columns `variant,standard,note,area`; `note` and `area` are optional) is the variant-character dictionary, loaded once when `zipcodetw.util` is imported by `load_variants_csv`. A variant may be more than one character (`槺榔`→`康榔`); longer variants are replaced first (`山霸畑`→`山霸田`, though `畑`→`煙`). A row with an `area` (a district) overrides the one without it when the address has that district: `畓` is `隙` in `岡山區` (`山隙路`) but `沓` elsewhere (`山沓路` of 小港區). Don't trust the post office's API for such a character: asked for `岡山區…山畓路`, it answers with 小港區. A missing header, a bad row, a duplicate variant (of the same area), an area that doesn't end with `鄉鎮市區`, an area's variant that has no row for everywhere, a variant with a character the normalization already handles (spaces, commas, `-`, `~`, full-width digits, Chinese numerals), or a standard form that itself contains a variant raises `ValueError` at import. Quote a `note` that contains a comma. It is applied to both the CSV and the query, so after editing it delete and rebuild the `.db`.
-- `scripts/stat.py` is stale: it reads `_dir.tokens_rzpairs_map` / `tokens_gzipcode_map`, which belonged to the pre-v0.4 in-memory index and no longer exist.

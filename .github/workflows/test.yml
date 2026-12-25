@@ -1,0 +1,27 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.13', '3.14', '3.15']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      # it also builds the index into the installed package
+      - run: python -m pip install '.[test]'
+      - run: python -W error -m pytest test.py -W error
+      - name: Find with the installed package
+        working-directory: ${{ runner.temp }}
+        run: python -c "import zipcodetw; assert zipcodetw.find('臺北市信義區市府路1號') == '110204'"

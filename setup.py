@@ -49,9 +49,16 @@ setup(
 
     packages = find_packages(),
     python_requires = '>=3.13',
-    # for scripts/chp_api.py, which reads the settings of the post office's
-    # API from .env; the library itself has no dependency
-    extras_require = {'chp-api': ['python-dotenv']},
+    # the library itself has no dependency
+    extras_require = {
+        # for scripts/chp_api.py, which reads the settings of the post
+        # office's API from .env
+        'chp-api': ['python-dotenv'],
+        # for web/zipcodetw_server.py
+        'web': ['flask'],
+        # for test.py, which skips the tests of the two above without them
+        'test': ['pytest', 'python-dotenv', 'flask'],
+    },
     package_data = {'zipcodetw': ['*.csv', '*.db']},
 
     cmdclass = {'build_py': zipcodetw_build_py},
