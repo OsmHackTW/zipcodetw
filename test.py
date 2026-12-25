@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 
 import io
+import os
+import sys
 from zipcodetw.util import Address
 
 def test_address_init():
@@ -2361,3 +2363,178 @@ def test_web_server_not_in_debug_mode(monkeypatch):
     assert len(run_args) == 1
     args, kargs = run_args[0]
     assert len(args) < 3 and not kargs.get('debug')
+
+DIRECTORY_CSV = '''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+110001,臺北市,信義區,市府路,單   1號至   9號
+110002,臺北市,信義區,市府路,雙   2號以上
+110003,臺北市,信義區,市府路,5號
+110004,臺北市,信義區,松仁路,全
+110005,臺北市,信義區,松仁路,7號地下 3樓至 1樓'''
+
+def make_index(tmp_path):
+    db_path = tmp_path/'index of 1#.db' # the path needs quoting in a URI
+    Directory(str(db_path)).load_chp_csv(io.StringIO(DIRECTORY_CSV))
+    return str(db_path)
+
+def test_directory_file(tmp_path):
+
+    dir_ = Directory(make_index(tmp_path))
+
+    try:
+        # the answers don't depend on what was asked before
+        for _ in range(2):
+            assert dir_.find('臺北市信義區市府路') == '11000'
+            assert dir_.find('臺北市信義區市府路1號') == '110001'
+            assert dir_.find('臺北市信義區市府路5號') == '110003'
+            assert dir_.find('臺北市信義區市府路4號') == '110002'
+            assert dir_.find('信義區市府路') == '11000'
+            assert dir_.find('臺北市') == '11000'
+            # a basement floor is a negative number
+            assert dir_.find('臺北市信義區松仁路地下3樓') == '110004'
+            assert dir_.find('臺北市信義區松仁路7號地下2樓') == '110005'
+            assert dir_.find('') == ''
+
+        # find sees what is loaded after it
+        header = 'ZIPCODE,CITY,AREA,ROAD,SCOOP\n'
+        dir_.load_override_csv(io.StringIO(header+'110009,臺北市,信義區,市府路,雙   2號以上'))
+        assert dir_.find('臺北市信義區市府路4號') == '110009'
+        dir_.load_chp_csv(io.StringIO(header+'110010,臺北市,信義區,基隆路,全'))
+        assert dir_.find('臺北市信義區基隆路4號') == '110010'
+        assert dir_.find('臺北市') == '1100'
+
+        # it is opened again after closing
+        dir_.close()
+        assert dir_.find('臺北市信義區市府路1號') == '110001'
+    finally:
+        dir_.close()
+
+def test_directory_without_index(tmp_path):
+
+    import sqlite3
+
+    # find doesn't leave an empty index
+    db_path = tmp_path/'missing.db'
+    with pytest.raises(sqlite3.OperationalError):
+        Directory(str(db_path)).find('臺北市')
+    assert not db_path.exists()
+
+    # an index of an older version
+    conn = sqlite3.connect(db_path)
+    conn.execute('create table precise (addr_str text, rule_str text, zipcode text);')
+    conn.close()
+    with pytest.raises(RuntimeError, match='zipcodetw.builder'):
+        Directory(str(db_path)).find('臺北市')
+
+def test_directory_limits_cache(tmp_path, monkeypatch):
+
+    monkeypatch.setattr(Directory, 'MAX_AREAS', 2)
+    monkeypatch.setattr(Directory, 'MAX_KEYS', 2)
+    dir_ = Directory(make_index(tmp_path))
+
+    try:
+        for i in range(10):
+            assert dir_.find(f'某{i}市某區某路1號') == ''
+            assert dir_.find(f'某{i}市') == ''
+            assert dir_.find('臺北市信義區市府路1號') == '110001'
+        assert len(dir_._areas) <= 2 and len(dir_._zipcodes) <= 2 and len(dir_._rule_sets) <= 2
+    finally:
+        dir_.close()
+
+def test_directory_in_threads(tmp_path):
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    dir_ = Directory(make_index(tmp_path))
+    expected = {
+        '臺北市信義區市府路1號': '110001',
+        '臺北市信義區市府路4號': '110002',
+        '臺北市信義區松仁路7號': '110005',
+        '信義區市府路': '11000',
+        '某市某區某路1號': '',
+    }
+    addr_strs = list(expected)*200
+
+    def find(addr_str):
+        if addr_str == '某市某區某路1號':
+            # let the other threads read the index again
+            dir_._clear_cache()
+        return dir_.find(addr_str)
+
+    try:
+        with ThreadPoolExecutor(8) as executor:
+            assert list(executor.map(find, addr_strs)) == [expected[a] for a in addr_strs]
+    finally:
+        dir_.close()
+
+# The SQLite of macOS itself may crash in a forked process, as it logs by os_log.
+needs_safe_fork = pytest.mark.skipif(
+    not hasattr(os, 'fork') or sys.platform == 'darwin',
+    reason='needs a safe fork'
+)
+
+@needs_safe_fork
+@pytest.mark.filterwarnings('ignore::DeprecationWarning')
+def test_directory_after_fork(tmp_path):
+    check_directory_after_fork(make_index(tmp_path))
+
+@needs_safe_fork
+@pytest.mark.filterwarnings('ignore::DeprecationWarning')
+def test_directory_in_memory_after_fork():
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(io.StringIO(DIRECTORY_CSV))
+
+    try:
+        pid = os.fork()
+        if pid == 0:
+            is_ok = False
+            try:
+                is_ok = dir_.find('臺北市信義區市府路4號') == '110002'
+            finally:
+                os._exit(0 if is_ok else 1)
+        assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+    finally:
+        dir_.close()
+
+def check_directory_after_fork(db_path):
+
+    import signal
+    import threading
+
+    dir_ = Directory(db_path)
+    locked, done = threading.Event(), threading.Event()
+
+    def hold_lock():
+        with dir_.lock:
+            locked.set()
+            done.wait()
+
+    try:
+        assert dir_.find('臺北市信義區市府路1號') == '110001'
+        conn = dir_.conn
+
+        # the lock is held by a thread which the child doesn't have
+        thread = threading.Thread(target=hold_lock)
+        thread.start()
+        locked.wait()
+
+        pid = os.fork()
+        if pid == 0:
+            # the child must not use the connection of the parent
+            is_ok = False
+            try:
+                signal.alarm(10) # rather than waiting for the lock forever
+                dir_._clear_cache()
+                is_ok = dir_.find('臺北市信義區市府路4號') == '110002' and dir_.conn is not conn
+            finally:
+                os._exit(0 if is_ok else 1)
+
+        done.set()
+        thread.join()
+        assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+        dir_._clear_cache()
+        assert dir_.find('臺北市信義區市府路4號') == '110002'
+        assert dir_.conn is conn
+    finally:
+        done.set()
+        dir_.close()

@@ -94,11 +94,16 @@ some of its rules; the ones of a range or a whole road are chosen by the API in
     road name, e.g. `通南里5鄰中山路` is found as `通南里中山路`.
 14. The variant characters are now maintained in `zipcodetw/variants.csv`,
     and 脚, 舘, 双, 峯, 塩, 鷄 and 竂 were added.
-15. Added `Directory.close` for the `keep_alive` connection.
+15. Added `Directory.close` for closing the connection.
 16. Added `zipcodetw/2606_01_supplement.csv`, the rules which the CSV of
     Chunghwa Post lacks.
 17. Added `zipcodetw/2606_01_overrides.csv`, the ZIP codes of the rules
     which the CSV of Chunghwa Post gives several to.
+18. `zipcodetw.find` is 10x to 27x faster, i.e. 8 to 20 µs each for many
+    different addresses. The rules are now parsed while building the index,
+    so an old `.db` has to be deleted and built again. It keeps a read-only
+    connection and the areas it has read (up to ~50 MB for the whole
+    country), so restart the program after replacing the index.
 
 ### v0.6.5
 

@@ -1,10 +1,15 @@
 #!/usr/bin/env python
 
 import csv
+import json
+import os
 import re
 import sqlite3
+import threading
+import weakref
 from functools import wraps
 from os.path import dirname, join
+from pathlib import Path
 
 _variants_csv_path = join(dirname(__file__), 'variants.csv')
 
@@ -104,18 +109,19 @@ class Address:
     NAME  = 2
     UNIT  = 3
 
-    # the longer variant goes first
-    VARIANT_RE_STR = '|'.join(
-        re.escape(variant)
+    # The variants of a char go into a char class, which is much faster than an
+    # alternative each; the longer variant goes first.
+    LONG_VARIANT_RE_STR = ''.join(
+        re.escape(variant)+'|'
         for variant in sorted(_variant_standard_map, key=len, reverse=True)
-    # it matches nothing if there is no variant
-    ) or '(?!)'
+        if len(variant) > 1
+    )
+    VARIANT_CHARS_RE_STR = ''.join(
+        re.escape(variant) for variant in _variant_standard_map if len(variant) == 1
+    )
 
-    TO_REPLACE_RE = re.compile(VARIANT_RE_STR+r'''
-        |
-        [ 　,，~-]
-        |
-        [０-９]
+    TO_REPLACE_RE = re.compile(LONG_VARIANT_RE_STR+r'''
+        [ 　,，~０-９'''+VARIANT_CHARS_RE_STR+r'''-]
         |
         (?:
             [一二三四五六七八九]?十?[一二三四五六七八九]
@@ -138,7 +144,23 @@ class Address:
         '六': '6', '七': '7', '八': '8', '九': '9',
     }
 
-    CHINESE_NUMERALS_SET = set('一二三四五六七八九十')
+    # 十 is 10, 十一 is 11, 二十 is 20 and 二十一 is 21
+    TO_REPLACE_MAP.update(
+        (tens+'十'+ones, str((index_tens or 1)*10+index_ones))
+        for index_tens, tens in enumerate(['', *'一二三四五六七八九'])
+        for index_ones, ones in enumerate(['', *'一二三四五六七八九'])
+    )
+    # 二一 is 21
+    TO_REPLACE_MAP.update(
+        (tens+ones, str(index_tens*10+index_ones))
+        for index_tens, tens in enumerate('一二三四五六七八九', 1)
+        for index_ones, ones in enumerate('一二三四五六七八九', 1)
+    )
+
+    # the variants which an area overrides, e.g., 畓
+    AREA_VARIANTS = tuple({
+        variant for variants_map in _area_variants_map.values() for variant in variants_map
+    })
 
     # a temporary house number, e.g., 臨1號; a lane like 臨1巷 keeps its 臨
     TEMPORARY_NO_RE = re.compile(r'臨(?=\d+(?:之\d+)*號)')
@@ -178,57 +200,64 @@ class Address:
     NO_AFTER_FLOOR_RE = re.compile(r'(?<=\d樓)之(?:\d+(?![\d樓])|[一二三四五六七八九十]+)')
 
     @staticmethod
+    def get_to_replace_map(s):
+        '''Get the map for a string which has a variant that an area overrides,
+        e.g., 畓 is 隙 in 岡山區, but 沓 elsewhere.'''
+
+        to_replace_map = Address.TO_REPLACE_MAP
+        compact_s = Address.SEPARATOR_RE.sub('', s)
+        for area, variant_standard_map in _area_variants_map.items():
+            if area in compact_s:
+                to_replace_map = {**to_replace_map, **variant_standard_map}
+
+        return to_replace_map
+
+    @staticmethod
     def normalize(s):
 
         if isinstance(s, bytes):
             s = s.decode('utf-8')
 
-        # e.g., 畓 is 隙 in 岡山區, but 沓 elsewhere
-        area_variant_standard_map = {}
-        compact_s = Address.SEPARATOR_RE.sub('', s)
-        for area, variant_standard_map in _area_variants_map.items():
-            if area in compact_s:
-                area_variant_standard_map.update(variant_standard_map)
+        # Most of the addresses need only a few of the replacements, and looking
+        # for a char is much faster than a regex which doesn't match.
 
-        def replace(m):
+        to_replace_map = Address.TO_REPLACE_MAP
+        for variant in Address.AREA_VARIANTS:
+            if variant in s:
+                to_replace_map = Address.get_to_replace_map(s)
+                break
 
-            found = m.group()
-
-            if found in area_variant_standard_map:
-                return area_variant_standard_map[found]
-
-            if found in Address.TO_REPLACE_MAP:
-                return Address.TO_REPLACE_MAP[found]
-
-            # for '十' to '九十九'
-            if found[0] in Address.CHINESE_NUMERALS_SET:
-                if '十' in found:
-                    # 十 is 10, 十一 is 11, 二十 is 20 and 二十一 is 21
-                    tens, _, ones = found.partition('十')
-                    return Address.TO_REPLACE_MAP.get(tens, '1')+Address.TO_REPLACE_MAP.get(ones, '0')
-                # 二一 is 21
-                return Address.TO_REPLACE_MAP[found[0]]+Address.TO_REPLACE_MAP[found[1]]
-
-            return ''
-
-        s = Address.DASH_SECTION_RE.sub('1', s)
-        s = Address.TO_REPLACE_RE.sub(replace, s)
-        s = Address.ZERO_LETTER_RE.sub(lambda m: '0'*len(m.group()), s)
-        s = Address.LEADING_ZIPCODE_RE.sub('', s)
-        s = Address.REPEATED_AREA_RE.sub('', s)
-        s = Address.MALFORMED_NO_RE.sub('', s)
-        s = Address.TEMPORARY_NO_RE.sub('', s)
-        s = Address.ATTACHED_NO_RE.sub('之', s)
-        s = Address.SUBNO_AFTER_NO_RE.sub(r'\1\2號', s)
+        if '―' in s or '—' in s or '─' in s:
+            s = Address.DASH_SECTION_RE.sub('1', s)
+        # the strs which aren't in the map, e.g., a space, are removed
+        s = Address.TO_REPLACE_RE.sub(lambda m: to_replace_map.get(m[0], ''), s)
+        if 'O' in s or 'Ｏ' in s:
+            s = Address.ZERO_LETTER_RE.sub(lambda m: '0'*len(m.group()), s)
+        if s[:1].isdecimal():
+            s = Address.LEADING_ZIPCODE_RE.sub('', s)
+        if '縣' in s[3:]:
+            s = Address.REPEATED_AREA_RE.sub('', s)
+        if '第' in s or '之號' in s:
+            s = Address.MALFORMED_NO_RE.sub('', s)
+        if '臨' in s:
+            s = Address.TEMPORARY_NO_RE.sub('', s)
+        if '附' in s:
+            s = Address.ATTACHED_NO_RE.sub('之', s)
+        if '號之' in s:
+            s = Address.SUBNO_AFTER_NO_RE.sub(r'\1\2號', s)
 
         return s
 
     @staticmethod
     def tokenize(addr_str):
+        s = Address.normalize(addr_str)
+        if '樓之' in s:
+            s = Address.NO_AFTER_FLOOR_RE.sub('', s)
         # The - of a basement floor is added after the normalization, which
         # turns - into 之, so normalizing twice is harmless.
-        addr_str = Address.NO_AFTER_FLOOR_RE.sub('', Address.normalize(addr_str))
-        return Address.TOKEN_RE.findall(Address.BASEMENT_FLOOR_RE.sub('-', addr_str))
+        if '地下' in s:
+            s = Address.BASEMENT_FLOOR_RE.sub('-', s)
+        return Address.TOKEN_RE.findall(s)
 
     def __init__(self, addr_str):
         self.tokens = Address.tokenize(addr_str)
@@ -245,26 +274,144 @@ class Address:
     def __repr__(self):
         return f'Address({self.flat()!r})'
 
-    def get_floor(self, start_idx):
-        '''Get the floor written from the start index on; an address without
-        a floor is on the 1st floor, as it is to the post office.'''
-
-        for token in self.tokens[start_idx:]:
-            if token[Address.UNIT] == '樓' and token[Address.NO]:
-                return int(token[Address.NO])
-
-        return 1
-
     def parse(self, idx):
         try:
             token = self.tokens[idx]
         except IndexError:
             return (0, 0)
         else:
-            return (
-                int(token[Address.NO]        or 0),
-                int(token[Address.SUBNO][1:] or 0)
-            )
+            return parse_no(token)
+
+def parse_no(token):
+    '''Get the number and the sub-number of a token.'''
+    no, subno = token[0], token[1]
+    return (int(no) if no else 0, int(subno[1:]) if subno else 0)
+
+def get_floor(tokens, start_idx):
+    '''Get the floor written from the start index on; an address without a floor
+    is on the 1st floor, as it is to the post office.'''
+
+    for token in tokens[start_idx:]:
+        if token[Address.UNIT] == '樓' and token[Address.NO]:
+            return int(token[Address.NO])
+
+    return 1
+
+# A number and its sub-number are encoded as an int, so a range of them is just
+# a range of ints. A sub-number which doesn't fit is as good as the largest one.
+# The number may be a basement floor, which is negative.
+SUBNO_BITS = 20
+MAX_SUBNO = (1 << SUBNO_BITS)-1
+UNBOUNDED = 1 << 62
+
+def encode_no(no, subno):
+    return max(min(no << SUBNO_BITS | min(subno, MAX_SUBNO), UNBOUNDED), -UNBOUNDED)
+
+class CompiledRule:
+    '''A rule which is ready to match, without parsing its string. The index has
+    the fields of it as JSON, so they must be plain values.'''
+
+    # the flags
+    IS_BARE  = 1 # it has no rule token, e.g., 156號
+    IS_WHOLE = 2 # it is just 全
+    # it covers the numbers after its tokens, e.g., 單 1號至 9號 or 全, but not
+    # 156號 or 1附號, which are about a single number
+    IS_RANGE = 4
+
+    # what a rule matches as
+    CLAIMS_SUBNO, MATCHED, RELAXED = 1, 2, 3
+
+    __slots__ = (
+        # the tokens which must be equal are the ones of the address from start
+        # to last_pos; the ones before start are already compared
+        'start', 'last_pos', 'tokens',
+        # 1 or 0 for 單 or 雙, or None
+        'parity',
+        # the range of the encoded numbers; the relaxed one covers the
+        # sub-numbers of an upper bound which has no sub-number
+        'low', 'high', 'relaxed_high',
+        # the numbers whose sub-numbers it names
+        'claimed_nos',
+        # (low, high), where None is unbounded, or None
+        'floor_range',
+        'flags',
+        # the orders of the matches, by what it matches as; the lower goes first
+        'orders',
+        'zipcode',
+    )
+
+    def __init__(self, *fields):
+        (
+            self.start, self.last_pos, tokens, self.parity,
+            self.low, self.high, self.relaxed_high,
+            self.claimed_nos, self.floor_range, self.flags, self.orders,
+            self.zipcode,
+        ) = fields
+        # JSON has no tuple
+        self.tokens = [tuple(token) for token in tokens]
+
+    def match(self, tokens):
+        '''Return what it matches the tokens of an address as, or None. The
+        tokens before start aren't compared.'''
+
+        last_pos = self.last_pos
+        if last_pos >= len(tokens):
+            return None
+
+        is_relaxed = False
+
+        # tokens must be matched exactly
+
+        if self.tokens:
+            his_tokens = tokens[self.start:last_pos+1]
+            if his_tokens != self.tokens:
+                # A number without a rule token, e.g., 156號, covers its
+                # sub-numbers, e.g., 156之7號, but only as the last resort.
+                my_token, his_token = self.tokens[-1], his_tokens[-1]
+                if not (
+                    self.flags & CompiledRule.IS_BARE and
+                    his_tokens[:-1] == self.tokens[:-1] and
+                    my_token[Address.NO] and not my_token[Address.SUBNO] and
+                    my_token[Address.UNIT] == '號' == his_token[Address.UNIT] and
+                    my_token[Address.NO] == his_token[Address.NO] and
+                    his_token[Address.SUBNO]
+                ):
+                    return None
+                is_relaxed = True
+
+        # check the floor condition
+
+        if self.floor_range is not None:
+            low, high = self.floor_range
+            floor = get_floor(tokens, last_pos+1)
+            if (low is not None and floor < low) or (high is not None and floor > high):
+                return None
+
+        # check the number
+
+        if last_pos+1 < len(tokens):
+            no, subno = parse_no(tokens[last_pos+1])
+        else:
+            no = subno = 0
+
+        encoded_no = encode_no(no, subno)
+        if encoded_no < self.low or encoded_no > self.relaxed_high:
+            return None
+        if encoded_no == 0 and not self.flags & CompiledRule.IS_BARE:
+            return None
+        if self.parity is not None and no & 1 != self.parity:
+            return None
+
+        if is_relaxed or encoded_no > self.high:
+            return CompiledRule.RELAXED
+
+        # The rule which names the sub-numbers of the number goes first, even
+        # if it comes later, e.g., 118之1號 is within 118之1號至172號, not
+        # 26之65號至118號.
+        if subno and no in self.claimed_nos:
+            return CompiledRule.CLAIMS_SUBNO
+
+        return CompiledRule.MATCHED
 
 class Rule(Address):
 
@@ -394,123 +541,244 @@ class Rule(Address):
             self.tokens[-1][Address.UNIT] == '號'
         )
 
-    def is_no_with_its_subno(self, his_token):
-        my_token = self.tokens[-1]
-        return (
-            my_token[Address.NO] != '' and
-            my_token[Address.SUBNO] == '' and
-            my_token[Address.UNIT] == '號' and
-            his_token[Address.NO] == my_token[Address.NO] and
-            his_token[Address.SUBNO] != '' and
-            his_token[Address.UNIT] == my_token[Address.UNIT]
-        )
-
-    def is_within_floor_range(self, floor):
-        if self.floor_range is None:
-            return True
-        low, high = self.floor_range
-        return (low is None or floor >= low) and (high is None or floor <= high)
-
     def has_bound(self):
         return self.get_last_pos() < len(self.tokens)-1
 
-    def match(self, addr, strict=False):
+    def get_no_range(self):
+        '''Get the range of the encoded numbers which it covers, as (low, high,
+        relaxed high).
 
-        my_last_pos = self.get_last_pos()
+        An upper bound without a sub-number covers all of its sub-numbers, e.g.,
+        484之85號 is within 至484號; but 25之4號 isn't within 25之3號以下. It is
+        what the relaxed high is for.'''
 
-        # tokens must be matched exactly
+        if not self.rule_tokens:
+            return (-UNBOUNDED, UNBOUNDED, UNBOUNDED)
 
-        if my_last_pos >= len(addr.tokens):
-            return False
+        no, subno = self.parse(-1)
+        my_no = encode_no(no, subno)
+        # 7號 and 7之n號 are from first_of_no to last_of_no
+        first_of_no, last_of_no = encode_no(no, 0), encode_no(no, MAX_SUBNO)
+        relaxed_no = my_no if subno else last_of_no
 
-        i = my_last_pos
-        while i >= 0:
-            if self.tokens[i] != addr.tokens[i] and not (
-                # A number without a rule token, e.g., 156號, covers its
-                # sub-numbers, e.g., 156之7號. It doesn't in strict mode.
-                not strict and
-                not self.rule_tokens and
-                i == my_last_pos and
-                self.is_no_with_its_subno(addr.tokens[i])
-            ):
-                return False
-            i -= 1
+        low, high, relaxed_high = -UNBOUNDED, UNBOUNDED, UNBOUNDED
+        for rule_token in self.rule_tokens:
 
-        # check the floor condition
+            if rule_token == '以上':
+                range_ = (my_no, UNBOUNDED, UNBOUNDED)
+            elif rule_token == '以下':
+                range_ = (-UNBOUNDED, my_no, relaxed_no)
+            elif rule_token == '至':
+                asst_no, asst_subno = self.parse(-2)
+                range_ = (encode_no(asst_no, asst_subno), my_no, relaxed_no)
+                if '含附號全' in self.rule_tokens:
+                    range_ = (
+                        min(range_[0], first_of_no) if asst_no <= no else first_of_no,
+                        last_of_no,
+                        last_of_no,
+                    )
+            elif rule_token == '含附號':
+                range_ = (first_of_no, last_of_no, last_of_no)
+            elif rule_token == '附號全':
+                range_ = (first_of_no+1, last_of_no, last_of_no)
+            elif rule_token == '及以上附號':
+                range_ = (my_no, last_of_no, last_of_no)
+            elif rule_token == '含附號以下':
+                range_ = (-UNBOUNDED, last_of_no, last_of_no)
+            else:
+                continue
 
-        if not self.is_within_floor_range(addr.get_floor(my_last_pos+1)):
-            return False
+            low = max(low, range_[0])
+            high = min(high, range_[1])
+            relaxed_high = min(relaxed_high, range_[2])
 
-        # check the rule tokens
-
-        his_no_pair = addr.parse(my_last_pos+1)
-        if self.rule_tokens and his_no_pair == (0, 0):
-            return False
-
-        my_no_pair      = self.parse(-1)
-        my_asst_no_pair = self.parse(-2)
-
-        # An upper bound without a sub-number covers all of its sub-numbers,
-        # e.g., 484之85號 is within 至484號; but 25之4號 isn't within 25之3號以下.
-        # It doesn't in strict mode.
-        is_within_my_no = his_no_pair <= my_no_pair or (
-            not strict and
-            my_no_pair[1] == 0 and his_no_pair[0] == my_no_pair[0]
-        )
-
-        for rt in self.rule_tokens:
-            if (
-                (rt == '單'         and not his_no_pair[0] & 1 == 1) or
-                (rt == '雙'         and not his_no_pair[0] & 1 == 0) or
-                (rt == '以上'       and not his_no_pair >= my_no_pair) or
-                (rt == '以下'       and not is_within_my_no) or
-                (rt == '至'         and not (
-                    my_asst_no_pair <= his_no_pair and is_within_my_no or
-                    '含附號全' in self.rule_tokens and his_no_pair[0] == my_no_pair[0]
-                )) or
-                (rt == '含附號'     and not  his_no_pair[0] == my_no_pair[0]) or
-                (rt == '附號全'     and not (his_no_pair[0] == my_no_pair[0] and his_no_pair[1] > 0)) or
-                (rt == '及以上附號' and not (his_no_pair[0] == my_no_pair[0] and his_no_pair[1] >= my_no_pair[1])) or
-                (rt == '含附號以下' and not (his_no_pair <= my_no_pair  or his_no_pair[0] == my_no_pair[0]))
-            ):
-                return False
-
-        return True
+        return (low, high, relaxed_high)
 
     # the ranks of a match; the lower one goes first
     CLAIMS_SUBNO, MATCHED, WITHIN_UPPER_BOUND, WITHIN_NO = range(4)
 
-    def match_rank(self, addr):
+    def get_relaxed_rank(self):
+        '''Get the rank of a match which is only within the relaxed range.
 
-        if not self.match(addr):
-            return None
+        The upper bound of 至 is an ordinary match, so the order of the CSV
+        decides, e.g., 106之1號 is within 100號至106號, not 106號至116號 which
+        comes later; but the one of 以下 is the last resort, e.g., 313之1號 is
+        within 單全, not 單313號以下. A number without a rule token goes after
+        it, e.g., 156之7號 is within 156號 only if no other rule matches; 10之1號
+        is within 雙10號以下, not 10號.'''
 
-        # An upper bound without a sub-number covers its sub-numbers. The one
-        # of a range is an ordinary match, so the order of the CSV decides,
-        # e.g., 106之1號 is within 100號至106號, not 106號至116號 which comes
-        # later; but the one of 以下 is the last resort, e.g., 313之1號 is
-        # within 單全, not 單313號以下. A number without a rule token goes
-        # after it, e.g., 156之7號 is within 156號 only if no other rule
-        # matches; 10之1號 is within 雙10號以下, not 10號.
-        if not self.match(addr, strict=True):
-            if '至' in self.rule_tokens:
-                return Rule.MATCHED
-            if not self.rule_tokens:
-                return Rule.WITHIN_NO
-            return Rule.WITHIN_UPPER_BOUND
+        if '至' in self.rule_tokens:
+            return Rule.MATCHED
+        if not self.rule_tokens:
+            return Rule.WITHIN_NO
+        return Rule.WITHIN_UPPER_BOUND
 
-        # The rule which names the sub-numbers of the number goes first, even
-        # if it comes later, e.g., 118之1號 is within 118之1號至172號, not
-        # 26之65號至118號.
-        his_no_pair = addr.parse(self.get_last_pos()+1)
-        names_subno = any('附號' in rt for rt in self.rule_tokens)
-        if his_no_pair[1] and any(
-            my_no_pair[0] == his_no_pair[0] and (my_no_pair[1] or names_subno)
-            for my_no_pair in (self.parse(-1), self.parse(-2))
+    def get_order(self, rank):
+        '''Get the order of a match of the rank among the ones of the other
+        rules; the lower goes first, and the CSV decides the equal ones.
+
+        A sub-number within 以下 only, or then within a number without a rule
+        token only, is the last resort. Otherwise the rule which matches more
+        tokens exactly goes first, e.g., 150之41巷全 is more specific than
+        150之41號至150之58號; then the rule which names the sub-number; and the
+        rule without a bound, e.g., 單全, goes after the rules with a bound.'''
+
+        order = max(rank, Rule.MATCHED)
+        order = order << 10 | 1023-min(self.get_last_pos()+1, 1023)
+        order = order << 2 | rank
+        return order << 1 | (not self.has_bound())
+
+    def compile(self, zipcode='', head_tokens=()):
+        '''Compile it into the fields of a CompiledRule. Its tokens which are
+        the same as the ones of the head address are left out, because all of
+        the rules of the head address have them.'''
+
+        last_pos = self.get_last_pos()
+        len_head_tokens = len(head_tokens)
+
+        start = len_head_tokens
+        if (
+            last_pos < len_head_tokens-1 or
+            self.tokens[:len_head_tokens] != list(head_tokens) or
+            # its last token may not be equal, see CompiledRule.match
+            (last_pos == len_head_tokens-1 and self.is_single_no())
         ):
-            return Rule.CLAIMS_SUBNO
+            start = 0
 
-        return Rule.MATCHED
+        names_subno = any('附號' in rule_token for rule_token in self.rule_tokens)
+        claimed_nos = sorted({
+            no for no, subno in (self.parse(-1), self.parse(-2)) if subno or names_subno
+        })
+
+        parity = None
+        low, high, relaxed_high = self.get_no_range()
+        if '單' in self.rule_tokens:
+            parity = 1
+        if '雙' in self.rule_tokens:
+            parity = 0
+
+        flags = 0
+        if not self.rule_tokens:
+            flags |= CompiledRule.IS_BARE
+        elif not self.is_of_a_no():
+            flags |= CompiledRule.IS_RANGE
+        if self.rule_tokens == {'全'} and self.floor_range is None:
+            flags |= CompiledRule.IS_WHOLE
+
+        return [
+            start, last_pos, self.tokens[start:last_pos+1], parity,
+            low, high, relaxed_high,
+            claimed_nos, self.floor_range, flags,
+            [
+                0,
+                self.get_order(Rule.CLAIMS_SUBNO),
+                self.get_order(Rule.MATCHED),
+                self.get_order(self.get_relaxed_rank()),
+            ],
+            zipcode,
+        ]
+
+    def match(self, addr, strict=False):
+        '''Whether it matches an address. If it is strict, an upper bound or a
+        number without a sub-number doesn't cover its sub-numbers.'''
+
+        matched_as = CompiledRule(*self.compile()).match(addr.tokens)
+        return matched_as is not None and not (
+            strict and matched_as == CompiledRule.RELAXED
+        )
+
+class RuleSet:
+    '''The compiled rules of a head address, in the order of the CSV.'''
+
+    __slots__ = ('head_tokens', 'rules', 'ranges', 'lanes', 'others', 'named_part_zipcode')
+
+    def __init__(self, compiled_str):
+
+        head_tokens, fields_list = json.loads(compiled_str)
+        self.head_tokens = [tuple(token) for token in head_tokens]
+        self.rules = [CompiledRule(*fields) for fields in fields_list]
+        self.named_part_zipcode = self._get_named_part_zipcode()
+
+        # Sort the rules out by the first token after the head address, so an
+        # address is only compared with the ones which may match:
+
+        # the ones about the number right after the head address
+        self.ranges = []
+        # the ones whose next token must have the same number and name, e.g.,
+        # 5 of 5巷全 or 156號
+        self.lanes = {}
+        # the ones which don't start with the head address
+        self.others = []
+
+        for i, rule in enumerate(self.rules):
+            if rule.start != len(self.head_tokens):
+                self.others.append((i, rule))
+            elif not rule.tokens:
+                self.ranges.append((rule.low, rule.relaxed_high, i, rule))
+            else:
+                token = rule.tokens[0]
+                self.lanes.setdefault(token[Address.NO] or token[Address.NAME], []).append((i, rule))
+
+    @staticmethod
+    def compile(head_addr_str, rule_str_zipcode_pairs):
+        head_tokens = Address.tokenize(head_addr_str)
+        return json.dumps([head_tokens, [
+            Rule(rule_str, head_addr_str).compile(zipcode, head_tokens)
+            for rule_str, zipcode in rule_str_zipcode_pairs
+        ]], ensure_ascii=False, separators=(',', ':'))
+
+    def get_zipcode(self, tokens):
+        '''Get the ZIP code of the rule which matches the tokens of an address
+        the best, or None.'''
+
+        len_head_tokens = len(self.head_tokens)
+        candidates = list(self.others)
+
+        if tokens[:len_head_tokens] == self.head_tokens:
+
+            if len(tokens) > len_head_tokens:
+                token = tokens[len_head_tokens]
+                no, subno = parse_no(token)
+                candidates += self.lanes.get(token[Address.NO] or token[Address.NAME], [])
+            else:
+                no = subno = 0
+
+            encoded_no = encode_no(no, subno)
+            candidates += [
+                (i, rule) for low, high, i, rule in self.ranges if low <= encoded_no <= high
+            ]
+
+        best_order, best_zipcode = None, None
+        for i, rule in candidates:
+            matched_as = rule.match(tokens)
+            if matched_as is not None:
+                order = (rule.orders[matched_as], i)
+                if best_order is None or order < best_order:
+                    best_order, best_zipcode = order, rule.zipcode
+
+        return best_zipcode
+
+    def _get_named_part_zipcode(self):
+        '''Get the common part of the ZIP codes of the rules which cover the
+        numbers right after the head address, e.g., 仁德路單3號至181巷, for a
+        named part which follows it, e.g., 仁德路六六東1巷.'''
+
+        rules = [rule for rule in self.rules if rule.last_pos == len(self.head_tokens)-1]
+
+        # 全 covers what the other rules, which are about the numbers, don't,
+        # e.g., 球場路文中巷 is within 球場路全, not 球場路單185號至199號.
+        whole_zipcodes = {rule.zipcode for rule in rules if rule.flags & CompiledRule.IS_WHOLE}
+        if len(whole_zipcodes) == 1:
+            return whole_zipcodes.pop()
+
+        # A rule of a number, e.g., 60號 or 1附號, is of a building or so; it
+        # doesn't cover a named part.
+        common_zipcode = None
+        for rule in rules:
+            if rule.flags & CompiledRule.IS_RANGE:
+                common_zipcode = Directory.get_common_part(common_zipcode, rule.zipcode)
+
+        return common_zipcode
 
 class Directory:
 
@@ -529,22 +797,91 @@ class Directory:
 
         return str_a[:i]
 
+    # The most areas, e.g., 臺北市信義區, to keep in the memory; the post office
+    # has 371.
+    MAX_AREAS = 512
+    # the most other keys to keep in the memory
+    MAX_KEYS = 4096
+
     def __init__(self, db_path, keep_alive=False):
         self.db_path = db_path
-        # It will always use a same connection if keep_alive is true.
+        # The connection which loads the CSV is kept if keep_alive is true. An
+        # in-memory index needs it. Otherwise it is closed after loading, and
+        # find opens a read-only one, which is always kept.
         self.keep_alive = keep_alive
-        self.conn = None
         self.cur = None
+        # The connection is shared by the threads, one at a time.
+        self.lock = threading.RLock()
+        self.conn = None
+        self._finalizer = None
+        self._clear_cache()
+        Directory._directories.add(self)
+
+    def _clear_cache(self):
+        # area_str -> (head_addr_str -> RuleSet or its str, addr_str -> zipcode)
+        self._areas = {}
+        self._rule_sets = {}
+        self._zipcodes = {}
 
     def close(self):
-        # It only matters if keep_alive is true; the connection is closed
-        # after every call otherwise.
-        if self.conn is not None:
-            self.conn.close()
-            self.conn = None
+        '''Close the connection, if any. It is opened again when needed, except
+        that an in-memory index is lost.'''
+        with self.lock:
+            if self._finalizer is not None:
+                self._finalizer()
+            self.conn = self._finalizer = None
+            self._clear_cache()
+
+    def _open(self, read_only):
+
+        if read_only:
+            uri = Path(self.db_path).absolute().as_uri()+'?mode=ro'
+            conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        else:
+            conn = sqlite3.connect(self.db_path, check_same_thread=False)
+
+        self.conn = conn
+        # it is closed with the directory, or at exit
+        self._finalizer = weakref.finalize(self, conn.close)
+
+        if read_only and not conn.execute(
+            "select 1 from sqlite_master where name = 'compiled';"
+        ).fetchone():
+            self.close()
+            raise RuntimeError(
+                f'{self.db_path} is not an index of this version; delete it and '
+                'build it by python -m zipcodetw.builder'
+            )
+
+    def _query(self, sql, params):
+
+        with self.lock:
+
+            if self.conn is None:
+                self._open(read_only=not self.keep_alive)
+
+            return self.conn.execute(sql, params).fetchall()
+
+    # every directory, for a forked process
+    _directories = weakref.WeakSet()
+    _inherited_conns = []
+
+    @staticmethod
+    def _after_fork_in_child():
+        '''A connection must not be used, nor closed, in a forked process, and
+        the lock may be held by a thread which doesn't exist there. An in-memory
+        index has no file to share, and is lost without its connection.'''
+
+        for dir_ in list(Directory._directories):
+            dir_.lock = threading.RLock()
+            if dir_.conn is not None and dir_.db_path != ':memory:':
+                dir_._finalizer.detach()
+                Directory._inherited_conns.append(dir_.conn)
+                dir_.conn = dir_._finalizer = None
 
     def create_tables(self):
 
+        # the rules as they are in the CSV
         self.cur.execute('''
             create table if not exists precise (
                 addr_str text,
@@ -554,12 +891,35 @@ class Directory:
             );
         ''')
 
+        # the rules of each head address in precise, compiled for find
+        self.cur.execute('''
+            create table if not exists compiled (
+                addr_str text primary key,
+                rules    text
+            ) without rowid;
+        ''')
+
         self.cur.execute('''
             create table if not exists gradual (
                 addr_str text primary key,
                 zipcode  text
-            );
+            ) without rowid;
         ''')
+
+    def compile_rules(self, addr_strs):
+        '''Compile the rules of the head addresses again.'''
+
+        for addr_str in addr_strs:
+            self.cur.execute('''
+                select   rule_str, zipcode
+                from     precise
+                where    addr_str = ?
+                -- The rules may overlap; keep them in the order of the CSV.
+                order by rowid;
+            ''', (addr_str,))
+            self.cur.execute('replace into compiled values (?, ?);', (
+                addr_str, RuleSet.compile(addr_str, self.cur.fetchall())
+            ))
 
     def put_precise(self, addr_str, rule_str, zipcode):
 
@@ -625,28 +985,37 @@ class Directory:
             # (a, b, c, d) -> (a, c)
             self.put_gradual(addr.pick_to_flat(0, 2), zipcode)
 
+        return addr.flat()
+
     def within_a_transaction(method):
 
         @wraps(method)
         def method_wrapper(self, *args, **kargs):
 
-            if not self.keep_alive or self.conn is None:
-                self.conn = sqlite3.connect(self.db_path)
-            self.cur = self.conn.cursor()
+            with self.lock:
 
-            try:
-                retval = method(self, *args, **kargs)
-            except BaseException:
-                self.conn.rollback()
-                raise
-            else:
-                self.conn.commit()
-            finally:
-                self.cur.close()
                 if not self.keep_alive:
-                    self.conn.close()
+                    # the one of find is read-only
+                    self.close()
+                if self.conn is None:
+                    self._open(read_only=False)
+                self.cur = self.conn.cursor()
 
-            return retval
+                try:
+                    retval = method(self, *args, **kargs)
+                except BaseException:
+                    self.conn.rollback()
+                    raise
+                else:
+                    self.conn.commit()
+                finally:
+                    self.cur.close()
+                    self.cur = None
+                    self._clear_cache()
+                    if not self.keep_alive:
+                        self.close()
+
+                return retval
 
         return method_wrapper
 
@@ -658,13 +1027,17 @@ class Directory:
         lines_iter = iter(chp_csv_lines)
         next(lines_iter)
 
+        # a dict keeps the order
+        head_addr_strs = {}
         for row in csv.reader(lines_iter):
 
-            self.put(
+            head_addr_strs[self.put(
                 ''.join(row[1:-1]),
                 row[-1],
                 row[0],
-            )
+            )] = None
+
+        self.compile_rules(head_addr_strs)
 
     @within_a_transaction
     def load_override_csv(self, override_csv_lines):
@@ -678,37 +1051,97 @@ class Directory:
         for row in csv.reader(lines_iter):
 
             head_addr_str = ''.join(row[1:-1])
+            addr_str = Address(head_addr_str).flat()
             self.cur.execute('''
                 update precise
                 set    zipcode = ?
                 where  addr_str = ? and rule_str = ?;
-            ''', (row[0], Address(head_addr_str).flat(), head_addr_str+row[-1]))
+            ''', (row[0], addr_str, head_addr_str+row[-1]))
 
             if self.cur.rowcount != 1:
                 raise ValueError(f'no such rule to override: {row!r}')
 
-    def get_rule_str_zipcode_pairs(self, addr_str):
+            self.compile_rules([addr_str])
 
-        self.cur.execute('''
-            select   rule_str, zipcode
-            from     precise
-            where    addr_str = ?
-            -- The rules may overlap; keep them in the order of the CSV.
-            order by rowid;
-        ''', (addr_str,))
+    def get_area(self, area_str):
+        '''Get everything whose key starts with an area, e.g., 臺北市信義區, as
+        (head_addr_str -> RuleSet or its str, addr_str -> zipcode). The addresses
+        of an area usually come together, and most of the keys which find looks
+        up don't exist, so it is much faster than querying the keys.'''
 
-        return self.cur.fetchall()
+        # What is read before loading must not go into the cache after it, so
+        # the cache is got first.
+        areas = self._areas
+        area = areas.get(area_str)
+        if area is None:
 
-    def get_gradual_zipcode(self, addr_str):
+            # the last char goes after the other ones
+            params = (area_str, area_str+'\U0010ffff')
+            area = (
+                dict(self._query('''
+                    select addr_str, rules
+                    from   compiled
+                    where  addr_str >= ? and addr_str < ?;
+                ''', params)),
+                dict(self._query('''
+                    select addr_str, zipcode
+                    from   gradual
+                    where  addr_str >= ? and addr_str < ?;
+                ''', params)),
+            )
 
-        self.cur.execute('''
-            select zipcode
-            from   gradual
-            where  addr_str = ?;
-        ''', (addr_str,))
+            with self.lock:
+                while len(areas) >= Directory.MAX_AREAS:
+                    del areas[next(iter(areas))]
+                areas[area_str] = area
 
-        row = self.cur.fetchone()
-        return row and row[0] or None
+        return area
+
+    def get_rule_set(self, addr_str, area_str=None):
+        '''Get the rules of a head address, or None. The area is the start of the
+        address, if known.'''
+
+        if area_str and addr_str.startswith(area_str):
+            rule_sets = self.get_area(area_str)[0]
+            rule_set = rule_sets.get(addr_str)
+        else:
+            rule_sets = self._rule_sets
+            try:
+                rule_set = rule_sets[addr_str]
+            except KeyError:
+                rows = self._query('select rules from compiled where addr_str = ?;', (addr_str,))
+                rule_set = rows[0][0] if rows else None
+                if len(rule_sets) >= Directory.MAX_KEYS:
+                    rule_sets.clear()
+                rule_sets[addr_str] = rule_set
+
+        if isinstance(rule_set, str):
+            rule_set = rule_sets[addr_str] = RuleSet(rule_set)
+
+        return rule_set
+
+    def get_gradual_zipcode(self, addr_str, area_str=None):
+
+        if area_str and addr_str.startswith(area_str):
+            return self.get_area(area_str)[1].get(addr_str)
+
+        zipcodes = self._zipcodes
+        try:
+            return zipcodes[addr_str]
+        except KeyError:
+            rows = self._query('select zipcode from gradual where addr_str = ?;', (addr_str,))
+            zipcode = rows[0][0] if rows else None
+            if len(zipcodes) >= Directory.MAX_KEYS:
+                zipcodes.clear()
+            zipcodes[addr_str] = zipcode
+            return zipcode
+
+    @staticmethod
+    def get_area_str(tokens):
+        '''Get the first two tokens, which are usually the city and the district.
+        It is None if there aren't more tokens, as the area may be a whole
+        city.'''
+        return ''.join(tokens[0]+tokens[1]) if len(tokens) > 2 else None
 
     # the number of a 鄰, which may follow a village written without its 村 or
     # 里, e.g., 達卡努瓦3鄰
@@ -720,6 +1153,7 @@ class Directory:
         number, e.g., 邱厝北巷.'''
 
         tokens_list = []
+        area_str = Directory.get_area_str(tokens)
         for k in range(len(tokens)-1):
             token, next_token = tokens[k], tokens[k+1]
             if (
@@ -729,9 +1163,7 @@ class Directory:
                 # e.g., 復興3巷 is in the directory, so it isn't 復興巷, even
                 # if there is a 村 or 里 before it
                 not any(
-                    self.get_rule_str_zipcode_pairs(
-                        ''.join(''.join(t) for t in lane_tokens[f:])
-                    )
+                    self.get_rule_set(''.join(''.join(t) for t in lane_tokens[f:]), area_str)
                     for lane_tokens in (
                         tokens[:k+2],
                         [t for t in tokens[:k+2] if t[Address.UNIT] not in ('村', '里')],
@@ -763,7 +1195,9 @@ class Directory:
             district, village, rest = tokens[k-2], tokens[k-1], tokens[k]
             if not (
                 district[Address.UNIT] in ('鄉', '鎮', '市', '區') and
-                village[Address.NAME]
+                village[Address.NAME] and
+                # the 村 or 里 which may be of the village
+                (rest[Address.NAME][:1] in ('村', '里') or rest[Address.UNIT] in ('村', '里'))
             ):
                 continue
 
@@ -805,7 +1239,6 @@ class Directory:
 
         return tokens
 
-    @within_a_transaction
     def find(self, addr_str):
 
         tokens = Directory.rejoin_village(Address.tokenize(addr_str))
@@ -870,6 +1303,7 @@ class Directory:
         The 村 or 里 before the road is dropped.'''
 
         tokens_list = []
+        area_str = Directory.get_area_str(tokens)
         for k, token in enumerate(tokens):
             name, unit = token[Address.NAME], token[Address.UNIT]
             next_token = tokens[k+1] if k+1 < len(tokens) else ('', '', '', '')
@@ -894,9 +1328,9 @@ class Directory:
             area_tokens = [t for t in tokens[:k] if t[Address.UNIT] not in ('村', '里')]
 
             def is_in_directory(road_tokens):
-                return bool(self.get_rule_str_zipcode_pairs(
-                    ''.join(''.join(t) for t in area_tokens+road_tokens)
-                ))
+                return self.get_rule_set(
+                    ''.join(''.join(t) for t in area_tokens+road_tokens), area_str
+                ) is not None
 
             if (
                 is_in_directory(road_tokens) and
@@ -927,6 +1361,13 @@ class Directory:
         not be in the directory itself. The 村 or 里 before it is dropped. It
         is None if there is no such lane.'''
 
+        # most of the addresses don't have one
+        for token in tokens:
+            if token[Address.NAME][-1:] in ('東', '西', '南', '北') and token[Address.UNIT] in ('', '巷'):
+                break
+        else:
+            return None
+
         tokens = [t for t in tokens if t[Address.UNIT] not in ('村', '里')]
 
         for k in range(1, len(tokens)):
@@ -946,9 +1387,9 @@ class Directory:
                 continue
 
             # e.g., 民族街147北3巷 has its own rules
-            if self.get_rule_str_zipcode_pairs(
-                ''.join(''.join(t) for t in tokens[:end])
-            ):
+            if self.get_rule_set(
+                ''.join(''.join(t) for t in tokens[:end]), Directory.get_area_str(tokens)
+            ) is not None:
                 continue
 
             if m.group('digits'):
@@ -972,6 +1413,7 @@ class Directory:
         a building. The place must not be in the directory itself, and the 村
         or 里 before it is ignored.'''
 
+        area_str = Directory.get_area_str(tokens)
         for k in range(len(tokens)-1):
             token, next_token = tokens[k], tokens[k+1]
             if not (
@@ -983,9 +1425,9 @@ class Directory:
             area_tokens = [t for t in tokens[:k] if t[Address.UNIT] not in ('村', '里')]
 
             # A place in the directory, e.g., 福星 of 福星街, has its own rules.
-            if self.get_rule_str_zipcode_pairs(
-                ''.join(''.join(t) for t in area_tokens+[token])
-            ):
+            if self.get_rule_set(
+                ''.join(''.join(t) for t in area_tokens+[token]), area_str
+            ) is not None:
                 continue
 
             zipcodes = set()
@@ -993,150 +1435,101 @@ class Directory:
                 road_addr_str = ''.join(
                     ''.join(t) for t in area_tokens+[('', '', token[Address.NAME], unit)]
                 )
-                for rule_str, rule_zipcode in self.get_rule_str_zipcode_pairs(road_addr_str):
-                    rule = Rule(rule_str, road_addr_str)
-                    if rule.rule_tokens and not rule.is_of_a_no():
-                        zipcodes.add(rule_zipcode)
+                rule_set = self.get_rule_set(road_addr_str, area_str)
+                if rule_set is not None:
+                    zipcodes.update(
+                        rule.zipcode for rule in rule_set.rules
+                        if rule.flags & CompiledRule.IS_RANGE
+                    )
 
             if len(zipcodes) == 1:
                 return zipcodes.pop()
 
         return None
 
-    def get_named_part_zipcode(self, addr, head_addr_str, rzpairs):
-        '''Get the common part of the ZIP codes of the rules which cover the
-        numbers right after the head address, e.g., 仁德路單3號至181巷, if a
-        named part follows the head address, e.g., 仁德路六六東1巷.'''
-
-        len_head_tokens = len(Address(head_addr_str))
-        if len_head_tokens >= len(addr) or addr.parse(len_head_tokens) != (0, 0):
-            return None
-
-        rule_zipcode_pairs = [
-            (Rule(rule_str, head_addr_str), zipcode) for rule_str, zipcode in rzpairs
-        ]
-
-        # 全 covers what the other rules, which are about the numbers, don't,
-        # e.g., 球場路文中巷 is within 球場路全, not 球場路單185號至199號.
-        whole_zipcodes = {
-            zipcode for rule, zipcode in rule_zipcode_pairs
-            if (
-                rule.rule_tokens == {'全'} and
-                rule.floor_range is None and
-                rule.get_last_pos() == len_head_tokens-1
-            )
-        }
-        if len(whole_zipcodes) == 1:
-            return whole_zipcodes.pop()
-
-        common_zipcode = None
-        for rule, zipcode in rule_zipcode_pairs:
-            # A rule of a number, e.g., 60號 or 1附號, is of a building or so;
-            # it doesn't cover a named part.
-            if (
-                rule.rule_tokens and
-                not rule.is_of_a_no() and
-                rule.get_last_pos() == len_head_tokens-1
-            ):
-                common_zipcode = Directory.get_common_part(common_zipcode, zipcode)
-
-        return common_zipcode
-
     def find_tokens(self, tokens):
 
-        addr = Address('')
-        addr.tokens = list(tokens)
-
-        len_addr_tokens = len(addr.tokens)
+        tokens = list(tokens)
+        len_tokens = len(tokens)
+        area_str = Directory.get_area_str(tokens)
 
         # find the longest head address which doesn't end with a number
-        start_len = len_addr_tokens
-        while start_len >= 0:
-            if addr.parse(start_len-1) == (0, 0):
-                break
+        start_len = len_tokens
+        while start_len > 0 and parse_no(tokens[start_len-1]) != (0, 0):
             start_len -= 1
 
         # The tokens after start_len are numbers, but they may still be a part
         # of the head address, e.g., 鼎金六巷.
-        for i in range(len_addr_tokens, 0, -1):
+        for i in range(len_tokens, 0, -1):
 
-            addr_str = addr.flat(i)
+            addr_str = ''.join([''.join(token) for token in tokens[:i]])
             head_addr_str = addr_str
 
-            rzpairs = self.get_rule_str_zipcode_pairs(addr_str)
+            rule_set = self.get_rule_set(addr_str, area_str)
 
             # for handling insignificant tokens and redundant unit
             if (
                 # It only runs once, and must be the first iteration.
                 i == start_len and
-                len_addr_tokens >= 4 and
-                addr.tokens[2][Address.UNIT] in '村里' and
-                not rzpairs
+                len_tokens >= 4 and
+                tokens[2][Address.UNIT] in '村里' and
+                rule_set is None
             ):
 
-                if addr.tokens[3][Address.UNIT] == '號' and not (
+                if tokens[3][Address.UNIT] == '號' and not (
                     # 三號路 is tokenized as 3號 and 路; its 3號 isn't a house
                     # number
-                    len_addr_tokens >= 5 and
-                    addr.tokens[4][Address.NAME][:1] in ('路', '街', '巷')
+                    len_tokens >= 5 and
+                    tokens[4][Address.NAME][:1] in ('路', '街', '巷')
                 ):
                     # empty the redundant unit in the token
-                    addr.tokens[2] = ('', '', addr.tokens[2][Address.NAME], '')
+                    tokens[2] = ('', '', tokens[2][Address.NAME], '')
                 else:
                     # delete insignificant token (whose unit is 村 or 里)
-                    del addr.tokens[2]
+                    del tokens[2]
 
                 # the longest head address goes first, e.g., 東一巷
-                for j in range(len(addr.tokens), 2, -1):
-                    head_addr_str = addr.flat(j)
-                    rzpairs = self.get_rule_str_zipcode_pairs(head_addr_str)
-                    if rzpairs:
+                for j in range(len(tokens), 2, -1):
+                    head_addr_str = ''.join([''.join(token) for token in tokens[:j]])
+                    rule_set = self.get_rule_set(head_addr_str, area_str)
+                    if rule_set is not None:
                         break
 
-            if rzpairs:
-                ranked_zipcodes = []
-                for rule_str, zipcode in rzpairs:
-                    rule = Rule(rule_str, head_addr_str)
-                    rank = rule.match_rank(addr)
-                    if rank is not None:
-                        ranked_zipcodes.append(((
-                            max(rank, Rule.MATCHED),
-                            -rule.get_last_pos(),
-                            rank,
-                            not rule.has_bound(),
-                        ), zipcode))
-                # A sub-number within 以下 only, or then within a number
-                # without a rule token only, is the last resort. Otherwise
-                # the rule which matches more tokens exactly goes first, e.g.,
-                # 150之41巷全 is more specific than 150之41號至150之58號; then
-                # the rule which names the sub-number; and the rule without a
-                # bound, e.g., 單全, goes after the rules with a bound.
-                # Otherwise the order of the CSV is kept, which min() keeps
-                # for equal keys.
-                if ranked_zipcodes:
-                    return min(ranked_zipcodes, key=lambda pair: pair[0])[1]
+            if rule_set is not None:
+
+                zipcode = rule_set.get_zipcode(tokens)
+                if zipcode is not None:
+                    return zipcode
 
                 # No rule matches a named part after the head address, e.g.,
                 # 仁德路六六東1巷; it is within the ranges of the head address.
-                named_part_zipcode = self.get_named_part_zipcode(addr, head_addr_str, rzpairs)
-                if named_part_zipcode and len(named_part_zipcode) > len(
-                    self.get_gradual_zipcode(head_addr_str) or ''
+                len_head_tokens = len(rule_set.head_tokens)
+                if (
+                    rule_set.named_part_zipcode and
+                    len_head_tokens < len(tokens) and
+                    parse_no(tokens[len_head_tokens]) == (0, 0) and
+                    len(rule_set.named_part_zipcode) > len(
+                        self.get_gradual_zipcode(head_addr_str, area_str) or ''
+                    )
                 ):
-                    return named_part_zipcode
+                    return rule_set.named_part_zipcode
 
             # A head address ends with a number, e.g., 鼎金六巷, is trusted
             # only if it has its own rules; 中山東路一段276巷 may just be
             # a part of 中山東路一段276巷中興二村.
-            if i > start_len and not rzpairs:
+            elif i > start_len:
                 continue
 
             # If the 村 or 里 was deleted, the head address without it which has
             # rules goes first, e.g., 下橋6巷 of 樹義里下橋6巷 without a number.
             gzipcode = (
-                rzpairs and self.get_gradual_zipcode(head_addr_str) or
-                self.get_gradual_zipcode(addr_str)
+                rule_set is not None and self.get_gradual_zipcode(head_addr_str, area_str) or
+                self.get_gradual_zipcode(addr_str, area_str)
             )
             if gzipcode:
                 return gzipcode
 
         return ''
+
+if hasattr(os, 'register_at_fork'): # not on Windows
+    os.register_at_fork(after_in_child=Directory._after_fork_in_child)
