@@ -8,7 +8,7 @@ This file provides guidance to AI coding agents when working with code in this r
 
 ## Commands
 
-There is no `requirements.txt`, lint config, or test config. The package is Python 3 only (`python_requires = '>=3.13'` in `setup.py`) and has no runtime dependencies; tests need `pytest`, the web demo needs `flask` (the extras `test` and `web` in `setup.py`; `test` has everything that no test is skipped for).
+There is no `requirements.txt`, lint config, or test config. `pyproject.toml` only says how to build; the metadata is in `setup.py`. The package is Python 3 only (`python_requires = '>=3.13'` in `setup.py`) and has no runtime dependencies; tests need `pytest`, the web demo needs `flask` (the extras `test` and `web` in `setup.py`; `test` has everything that no test is skipped for).
 
 ```bash
 # Build the SQLite index (required before zipcodetw.find works from source; ~2s, ~27MB)

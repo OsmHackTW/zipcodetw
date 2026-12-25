@@ -1,0 +1,5 @@
+[build-system]
+# license_expression of setup.py needs setuptools 77
+requires = ["setuptools>=77"]
+# the legacy one lets setup.py import zipcodetw.builder
+build-backend = "setuptools.build_meta:__legacy__"
