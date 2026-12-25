@@ -170,6 +170,10 @@ class Address:
     # a basement floor, e.g., 地下3樓, is the floor -3 (-3樓) after tokenizing
     BASEMENT_FLOOR_RE = re.compile(r'地下(?=\d+樓)')
 
+    # the number after a floor, e.g., 之1 of 4樓之1, which no rule has; 之3 of
+    # 2樓之3樓 is another floor
+    NO_AFTER_FLOOR_RE = re.compile(r'(?<=\d樓)之(?:\d+(?![\d樓])|[一二三四五六七八九十]+)')
+
     @staticmethod
     def normalize(s):
 
@@ -219,9 +223,8 @@ class Address:
     def tokenize(addr_str):
         # The - of a basement floor is added after the normalization, which
         # turns - into 之, so normalizing twice is harmless.
-        return Address.TOKEN_RE.findall(
-            Address.BASEMENT_FLOOR_RE.sub('-', Address.normalize(addr_str))
-        )
+        addr_str = Address.NO_AFTER_FLOOR_RE.sub('', Address.normalize(addr_str))
+        return Address.TOKEN_RE.findall(Address.BASEMENT_FLOOR_RE.sub('-', addr_str))
 
     def __init__(self, addr_str):
         self.tokens = Address.tokenize(addr_str)

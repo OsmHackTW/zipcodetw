@@ -995,6 +995,44 @@ def test_address_normalize_subno_after_no():
     assert Address.normalize('市府路1號之2樓') == '市府路1號之2樓'
     assert Address.normalize('市府路1號3樓之2') == '市府路1號3樓之2'
 
+def test_address_tokenize_no_after_floor():
+
+    # the number after a floor, e.g., 四樓之1, is dropped
+
+    expected = Address.tokenize('中心路102之8號四樓')
+    assert expected[-1] == ('4', '', '', '樓')
+    for addr_str in ('中心路102之8號四樓之1', '中心路102之8號4樓-12', '中心路102之8號四樓之一', '中心路102之8號四樓之十二'):
+        assert Address.tokenize(addr_str) == expected, addr_str
+    # but not another floor
+    assert Address.tokenize('市府路1號2樓之3樓')[-3:] == [('2', '', '', '樓'), ('', '', '之', ''), ('3', '', '', '樓')]
+    assert Address.tokenize('市府路1號2樓之12樓')[-3:] == [('2', '', '', '樓'), ('', '', '之', ''), ('12', '', '', '樓')]
+    # nor the number before the floor
+    assert Address.tokenize('市府路1號之2樓') == [('', '', '市府', '路'), ('1', '', '', '號'), ('', '', '之', ''), ('2', '', '', '樓')]
+
+def test_find_no_after_floor():
+
+    # The number after a floor doesn't make find drop the 里 of a road whose
+    # name has one (issue #2).
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+356003,苗栗縣,後龍鎮,埔頂里中心路,全
+356004,苗栗縣,後龍鎮,大山里中心路,全
+830695,高雄市,鳳山區,四維街,雙 116號至 152號 2樓以上
+830061,高雄市,鳳山區,四維街,雙 116號至 152號 1樓''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('苗栗縣後龍鎮埔頂里9鄰中心路102之8號四樓') == '356003'
+        assert dir_.find('苗栗縣後龍鎮埔頂里9鄰中心路102之8號四樓之1') == '356003'
+        assert dir_.find('苗栗縣後龍鎮大山里中心路102號四樓之一') == '356004'
+        # the floor still matters
+        assert dir_.find('高雄市鳳山區四維街130號十樓之2') == '830695'
+        assert dir_.find('高雄市鳳山區四維街130號一樓之2') == '830061'
+    finally:
+        dir_.close()
+
 def test_find_temporary_no_and_subno_after_no():
 
     chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
@@ -1156,6 +1194,32 @@ def test_find_variants_of_kaohsiung():
         assert dir_.find('高雄市那瑪夏區南沙魯里6鄰鍚安山36號') == '849001'
         assert dir_.find('高雄市三民區德西里3鄰中華横巷35號') == '807004'
         assert dir_.find('高雄市橋頭區頂鹽里1鄰北堺西路10號') == '825007'
+    finally:
+        dir_.close()
+
+def test_find_variants_of_miaoli():
+
+    # 㕑 is written as 廚 in the file, 敍 as 敘, 啓 as 啟, 薫 as 薰 and 内 as 內
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+368002,苗栗縣,西湖鄉,楓廚,全
+368099,苗栗縣,西湖鄉,其他路,全
+354002,苗栗縣,獅潭鄉,敘暢,全
+354099,苗栗縣,獅潭鄉,其他路,全
+357001,苗栗縣,通霄鎮,啟新路,全
+357099,苗栗縣,通霄鎮,其他路,全
+350002,苗栗縣,竹南鎮,迎薰路,全
+350003,苗栗縣,竹南鎮,塭內,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('苗栗縣西湖鄉湖東村3鄰楓㕑25之1號') == '368002'
+        assert dir_.find('苗栗縣獅潭鄉永興村7鄰敍暢57號') == '354002'
+        assert dir_.find('苗栗縣通霄鎮白東里17鄰啓新路60號') == '357001'
+        assert dir_.find('苗栗縣竹南鎮中港里14鄰迎薫路83號') == '350002'
+        assert dir_.find('苗栗縣竹南鎮港墘里12鄰塭内35之1號') == '350003'
     finally:
         dir_.close()
 
