@@ -24,7 +24,8 @@ setup(
     name = 'zipcodetw',
     version = '0.7.0',
     description = 'Find Taiwan ZIP code by address fuzzily.',
-    long_description = Path('README.rst').read_text(encoding='utf-8'),
+    long_description = Path('README.md').read_text(encoding='utf-8'),
+    long_description_content_type = 'text/markdown',
 
     author = 'Mosky',
     url = 'https://github.com/moskytw/zipcodetw',

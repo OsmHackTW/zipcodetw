@@ -1,5 +1,5 @@
 global-include README* LICENSE*
-include README.rst LICENSE.txt
+include README.md LICENSE.txt
 global-exclude *.pyc
 exclude zipcodetw/*.db
 include test.py
