@@ -1220,6 +1220,7 @@ def test_find_variants_of_miaoli():
         assert dir_.find('苗栗縣通霄鎮白東里17鄰啓新路60號') == '357001'
         assert dir_.find('苗栗縣竹南鎮中港里14鄰迎薫路83號') == '350002'
         assert dir_.find('苗栗縣竹南鎮港墘里12鄰塭内35之1號') == '350003'
+        assert Address.normalize('陜西路103號') == '陝西路103號'
     finally:
         dir_.close()
 
@@ -1368,13 +1369,21 @@ def test_supplement_csv():
     dir_ = Directory(':memory:', keep_alive=True)
     dir_.load_chp_csv(to_lines(row for row in rows if row[1] in cities))
 
+    # the ones out of Kaohsiung (issue #5)
+    others = [
+        ('臺中市西區忠誠里2鄰臺灣大道二段575號', '403', '403020'),
+        ('臺中市西區臺灣大道二段579號', '403', '403'),
+        ('南投縣集集鎮集集里10鄰初中四街22號', '552', '552004'),
+        ('南投縣集集鎮初中四街35號', '552', '552004'),
+    ]
+
     list_path = Path(__file__).parent/'verified data'/'Kaohsiung_unresolved.txt'
     if not list_path.exists():
         pytest.skip('needs the unresolved list')
     answers = [
         line.split('\t') for line in list_path.read_text(encoding='utf-8').splitlines()
         if '\t' in line and not line.startswith('#')
-    ]
+    ]+others
 
     try:
         # drop a rule of the supplement once the CSV covers it
@@ -1635,6 +1644,58 @@ def test_rule_init_bare_subno():
     rule = Rule('臺中市西區五權路1附號', '臺中市西區五權路')
     assert rule.tokens[-1] == ('1', '', '', '號')
     assert rule.rule_tokens == {'附號全'}
+
+def test_find_lane_named_after_no():
+
+    # 七二北巷 is a lane by the number 72 of the road; confirmed against Chunghwa
+    # Post's API (issue #5)
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+432011,臺中市,大肚區,沙田路二段,雙   2巷至 100號
+432003,臺中市,大肚區,沙田路二段,102巷全
+432011,臺中市,大肚區,沙田路二段,雙 104號至 130號
+432607,臺中市,大肚區,瑞井路,56號至  56之   6號
+432007,臺中市,大肚區,瑞井路,連   2號至 168號
+432608,臺中市,大肚區,遊園路一段,76之   1號至之  10號
+432008,臺中市,大肚區,遊園路一段,雙   8號至 146號
+432009,臺中市,大肚區,遊園路一段,雙 150巷以上
+428001,臺中市,大雅區,民族街,147巷全
+428009,臺中市,大雅區,民族街,149巷全
+428001,臺中市,大雅區,民族街１４７北三巷,連  24號以下
+428009,臺中市,大雅區,民族街１４７北三巷,25號至  25之   2號''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        for addr_str, zipcode in [
+            ('臺中市大肚區瑞井里13鄰遊園路一段七二北巷4弄2之1號', '432008'),
+            ('臺中市大肚區遊園路一段七二北巷4弄12號', '432008'),
+            ('臺中市大肚區遊園路一段七十二北巷4弄12號', '432008'),
+            ('臺中市大肚區遊園路一段72北巷4弄12號', '432008'),
+            ('臺中市大肚區遊園路一段一五二北三巷4號', '432009'),
+            ('臺中市大肚區瑞井里3鄰瑞井路六二西巷16弄7號', '432007'),
+            ('臺中市大肚區瑞井里3鄰瑞井路六二西巷3號', '432007'),
+            # 102北巷 is of 102巷, not of the ranges next to it
+            ('臺中市大肚區新興里7鄰沙田路二段一0二北巷13弄1號', '432003'),
+            ('臺中市大肚區新興里7鄰沙田路二段一〇二北巷23號', '432003'),
+            # a lane in the directory has its own rules
+            ('臺中市大雅區民族街147北三巷25之3號', '42800'),
+            ('臺中市大雅區三和里民族街147北三巷25之3號', '42800'),
+            # a digit alone may just be a name
+            ('臺中市大肚區遊園路一段八北巷4弄12號', '432'),
+        ]:
+            assert dir_.find(addr_str) == zipcode, addr_str
+    finally:
+        dir_.close()
+
+def test_address_normalize_dash_section():
+
+    # 一 of a section may be written as a dash
+    for dash in '―—─':
+        assert Address.normalize(f'美村路{dash}段564巷7號') == '美村路1段564巷7號'
+    # but - is 之
+    assert Address.normalize('美村路1段5-1號') == '美村路1段5之1號'
 
 def test_find_bare_subno():
 

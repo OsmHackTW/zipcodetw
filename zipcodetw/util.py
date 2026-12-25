@@ -151,6 +151,9 @@ class Address:
     # because 之2 may be a sub-number or a floor
     SUBNO_AFTER_NO_RE = re.compile(r'(\d+)號((?:之\d+)+)(?![\d樓])')
 
+    # 一 of a section may be written as a dash, e.g., 美村路―段
+    DASH_SECTION_RE = re.compile(r'[―—─](?=段)')
+
     # 0 may be written as a letter, e.g., 45Ｏ巷
     ZERO_LETTER_RE = re.compile(r'(?<=\d)[OＯ]+')
 
@@ -208,6 +211,7 @@ class Address:
 
             return ''
 
+        s = Address.DASH_SECTION_RE.sub('1', s)
         s = Address.TO_REPLACE_RE.sub(replace, s)
         s = Address.ZERO_LETTER_RE.sub(lambda m: '0'*len(m.group()), s)
         s = Address.LEADING_ZIPCODE_RE.sub('', s)
@@ -782,6 +786,15 @@ class Directory:
 
         zipcode = self.find_tokens(tokens)
 
+        # A lane named after its number, e.g., 七二北巷, is within 72巷. The
+        # number is more exact than what the ranges of the road have in common,
+        # so it wins a tie.
+        lane_tokens = self.get_lane_of_no_tokens(tokens)
+        if lane_tokens:
+            lane_zipcode = self.find_tokens(lane_tokens)
+            if len(lane_zipcode) >= len(zipcode):
+                zipcode = lane_zipcode
+
         # A numbered lane name which isn't in the directory may be within the
         # lane without the number, e.g., 邱厝北1巷 is within 邱厝北巷.
         if len(zipcode) < 6:
@@ -856,6 +869,61 @@ class Directory:
                 tokens_list.append(area_tokens+road_tokens+rest_tokens)
 
         return tokens_list
+
+    # the name of a lane by a number of the road, e.g., 七二北 of 七二北巷; a
+    # single digit, e.g., 八北巷, may just be a name
+    LANE_OF_NO_RE = re.compile(r'''
+        (?:
+            (?P<digits>[\d一二三四五六七八九〇零]{2,})
+            |
+            (?P<tens>[二三四五六七八九]?)十(?P<ones>[一二三四五六七八九]?)
+        )
+        [東西南北]
+    ''', re.X)
+
+    CHINESE_DIGIT_MAP = str.maketrans('一二三四五六七八九〇零', '12345678900')
+
+    def get_lane_of_no_tokens(self, tokens):
+        '''Get the tokens with a lane named after a number of the road and a
+        direction, e.g., 遊園路1段七二北巷, turned into the lane of the number,
+        e.g., 遊園路1段72巷. The lane may be numbered, e.g., 七二北3巷; it must
+        not be in the directory itself. The 村 or 里 before it is dropped. It
+        is None if there is no such lane.'''
+
+        tokens = [t for t in tokens if t[Address.UNIT] not in ('村', '里')]
+
+        for k in range(1, len(tokens)):
+            token = tokens[k]
+            m = Directory.LANE_OF_NO_RE.fullmatch(token[Address.NAME])
+            if not m or tokens[k-1][Address.UNIT] not in ('路', '街', '段'):
+                continue
+
+            if token[Address.UNIT] == '巷':
+                end = k+1
+            elif (
+                not token[Address.UNIT] and k+1 < len(tokens) and
+                tokens[k+1][Address.NO] and tokens[k+1][Address.UNIT] == '巷'
+            ):
+                end = k+2
+            else:
+                continue
+
+            # e.g., 民族街147北3巷 has its own rules
+            if self.get_rule_str_zipcode_pairs(
+                ''.join(''.join(t) for t in tokens[:end])
+            ):
+                continue
+
+            if m.group('digits'):
+                no = m.group('digits').translate(Directory.CHINESE_DIGIT_MAP)
+            else:
+                no = (
+                    (m.group('tens') or '一')+(m.group('ones') or '〇')
+                ).translate(Directory.CHINESE_DIGIT_MAP)
+
+            return tokens[:k]+[(str(int(no)), '', '', '巷')]+tokens[end:]
+
+        return None
 
     # the units of a road named after a place, e.g., 玉庫路 of 玉庫
     ROAD_OF_PLACE_UNITS = ('路', '街')
