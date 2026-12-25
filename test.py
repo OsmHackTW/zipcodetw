@@ -1711,6 +1711,79 @@ def test_find_village_by_name_length():
     finally:
         dir_.close()
 
+def test_find_village_before_road_named_with_hao():
+
+    # 三號路 is tokenized as 3號 and 路, so its 3號 isn't a house number right
+    # after the village, and the village isn't a place (issue #6)
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+521002,彰化縣,北斗鎮,三號路,全
+521032,彰化縣,北斗鎮,新市街,全
+523005,彰化縣,埤頭鄉,七號巷,全
+523008,彰化縣,埤頭鄉,六號巷,全
+523001,彰化縣,埤頭鄉,大湖,連 1號至 9號
+523002,彰化縣,埤頭鄉,大湖,連 10號以上''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        for addr_str, zipcode in [
+            ('彰化縣北斗鎮三號路1號', '521002'),
+            ('彰化縣北斗鎮新市里三號路1號', '521002'),
+            ('彰化縣北斗鎮新市里1鄰三號路1號', '521002'),
+            ('彰化縣北斗鎮新市里三號路', '521002'),
+            ('彰化縣北斗鎮新市里三號路25之3號3樓', '521002'),
+            ('彰化縣埤頭鄉合興村七號巷8號', '523005'),
+            ('彰化縣埤頭鄉合興村六號巷8號', '523008'),
+            # the 3號 right after 大湖村 is a house number of 大湖
+            ('彰化縣埤頭鄉大湖村3號', '523001'),
+            ('彰化縣埤頭鄉大湖村12號', '523002'),
+        ]:
+            assert dir_.find(addr_str) == zipcode, addr_str
+    finally:
+        dir_.close()
+
+def test_find_village_before_lane_without_no():
+
+    # no rule matches without a house number, but the lane itself is known
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+402010,臺中市,南區,下橋一巷,全
+402020,臺中市,南區,下橋六巷,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('臺中市南區下橋六巷') == '402020'
+        assert dir_.find('臺中市南區樹義里下橋六巷') == '402020'
+        assert dir_.find('臺中市南區樹義里5鄰下橋六巷') == '402020'
+    finally:
+        dir_.close()
+
+def test_find_village_before_numbered_lane_in_directory():
+
+    # 復興三巷 is in the directory, so it isn't 復興巷, with or without a village
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+805003,高雄市,旗津區,復興三巷,單  15號以下
+805002,高雄市,旗津區,復興三巷,單  21號至  23號
+805002,高雄市,旗津區,復興巷,全''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        for village in ('', '中山里', '中山里5鄰'):
+            assert dir_.find(f'高雄市旗津區{village}復興三巷25號') == '80500'
+            assert dir_.find(f'高雄市旗津區{village}復興三巷') == '80500'
+            assert dir_.find(f'高雄市旗津區{village}復興三巷15號') == '805003'
+            # 復興九巷 isn't in the directory
+            assert dir_.find(f'高雄市旗津區{village}復興九巷1號') == '805002'
+    finally:
+        dir_.close()
+
 def test_address_normalize_attached_no():
 
     # 附N is a sub-number, the same as 之N

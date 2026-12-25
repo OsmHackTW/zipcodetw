@@ -682,12 +682,17 @@ class Directory:
                 token[Address.NAME] and not token[Address.UNIT] and
                 next_token[Address.NO] and not next_token[Address.SUBNO] and
                 next_token[Address.UNIT] == '巷' and
-                # e.g., 復興3巷 is in the directory, so it isn't 復興巷
+                # e.g., 復興3巷 is in the directory, so it isn't 復興巷, even
+                # if there is a 村 or 里 before it
                 not any(
                     self.get_rule_str_zipcode_pairs(
-                        ''.join(''.join(t) for t in tokens[f:k+2])
+                        ''.join(''.join(t) for t in lane_tokens[f:])
                     )
-                    for f in range(k+1)
+                    for lane_tokens in (
+                        tokens[:k+2],
+                        [t for t in tokens[:k+2] if t[Address.UNIT] not in ('村', '里')],
+                    )
+                    for f in range(len(lane_tokens)-1)
                 )
             ):
                 tokens_list.append(
@@ -961,7 +966,12 @@ class Directory:
                 not rzpairs
             ):
 
-                if len_addr_tokens >= 4 and addr.tokens[3][Address.UNIT] == '號':
+                if addr.tokens[3][Address.UNIT] == '號' and not (
+                    # 三號路 is tokenized as 3號 and 路; its 3號 isn't a house
+                    # number
+                    len_addr_tokens >= 5 and
+                    addr.tokens[4][Address.NAME][:1] in ('路', '街', '巷')
+                ):
                     # empty the redundant unit in the token
                     addr.tokens[2] = ('', '', addr.tokens[2][Address.NAME], '')
                 else:
@@ -1012,7 +1022,12 @@ class Directory:
             if i > start_len and not rzpairs:
                 continue
 
-            gzipcode = self.get_gradual_zipcode(addr_str)
+            # If the 村 or 里 was deleted, the head address without it which has
+            # rules goes first, e.g., 下橋6巷 of 樹義里下橋6巷 without a number.
+            gzipcode = (
+                rzpairs and self.get_gradual_zipcode(head_addr_str) or
+                self.get_gradual_zipcode(addr_str)
+            )
             if gzipcode:
                 return gzipcode
 
