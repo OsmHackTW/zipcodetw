@@ -385,6 +385,15 @@ class Rule(Address):
             not self.rule_tokens & Rule.RANGE_RULE_TOKENS
         )
 
+    def is_single_no(self):
+        '''Whether it is only about a number, e.g., 55號 or 99號 1樓.'''
+        return (
+            not self.rule_tokens and
+            bool(self.tokens) and
+            self.tokens[-1][Address.NO] != '' and
+            self.tokens[-1][Address.UNIT] == '號'
+        )
+
     def is_no_with_its_subno(self, his_token):
         my_token = self.tokens[-1]
         return (
@@ -589,11 +598,18 @@ class Directory:
 
         # (a, b, c)
 
-        self.put_precise(
-            addr.flat(),
-            head_addr_str+tail_rule_str,
-            zipcode
-        )
+        rule_str = head_addr_str+tail_rule_str
+        is_new = self.put_precise(addr.flat(), rule_str, zipcode)
+
+        # The post office gives several ZIP codes to a same rule. Its API gives
+        # the smallest one of a single number, e.g., 大同路55號; otherwise the
+        # first one is kept, unless load_override_csv changes it.
+        if not is_new and Rule(rule_str, head_addr_str).is_single_no():
+            self.cur.execute('''
+                update precise
+                set    zipcode = min(zipcode, ?)
+                where  addr_str = ? and rule_str = ?;
+            ''', (zipcode, addr.flat(), rule_str))
 
         # (a, b, c) -> (a,); (a, b); (a, b, c); (b,); (b, c); (c,)
 
@@ -649,6 +665,27 @@ class Directory:
                 row[-1],
                 row[0],
             )
+
+    @within_a_transaction
+    def load_override_csv(self, override_csv_lines):
+        '''Change the ZIP codes of the rules which are already loaded. The
+        columns are the same as the ones of load_chp_csv. A rule which isn't
+        loaded raises ValueError.'''
+
+        lines_iter = iter(override_csv_lines)
+        next(lines_iter)
+
+        for row in csv.reader(lines_iter):
+
+            head_addr_str = ''.join(row[1:-1])
+            self.cur.execute('''
+                update precise
+                set    zipcode = ?
+                where  addr_str = ? and rule_str = ?;
+            ''', (row[0], Address(head_addr_str).flat(), head_addr_str+row[-1]))
+
+            if self.cur.rowcount != 1:
+                raise ValueError(f'no such rule to override: {row!r}')
 
     def get_rule_str_zipcode_pairs(self, addr_str):
 

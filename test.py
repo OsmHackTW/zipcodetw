@@ -1407,6 +1407,120 @@ def test_supplement_csv():
     finally:
         dir_.close()
 
+def test_load_duplicated_rules():
+
+    # The post office gives several ZIP codes to a same rule. Its API gives the
+    # smallest one of a single number.
+
+    chp_csv_lines = io.StringIO('''郵遞區號,縣市名稱,鄉鎮市區,原始路名,投遞範圍
+730212,臺南市,新營區,大同路,55號
+730211,臺南市,新營區,大同路,55號
+730008,臺南市,新營區,大同路,全
+407664,臺中市,西屯區,文心路二段,99號 1樓
+407663,臺中市,西屯區,文心路二段,99號 1樓
+407059,臺中市,西屯區,文心路二段,全
+830030,高雄市,鳳山區,華山街,單 189巷以上
+830029,高雄市,鳳山區,華山街,單 189巷以上''')
+
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(chp_csv_lines)
+
+    try:
+        assert dir_.find('臺南市新營區大同路55號') == '730211'
+        assert dir_.find('臺南市新營區大同路56號') == '730008'
+        assert dir_.find('臺中市西屯區文心路二段99號') == '407663'
+        # the first one of a range is kept
+        assert dir_.find('高雄市鳳山區華山街191號') == '830030'
+    finally:
+        dir_.close()
+
+def test_load_override_csv():
+
+    header = 'ZIPCODE,CITY,AREA,ROAD,SCOOP\n'
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(io.StringIO(header+'''830351,高雄市,鳳山區,華山街,單 195號至 211號
+830029,高雄市,鳳山區,華山街,單 189巷以上
+830030,高雄市,鳳山區,華山街,單 189巷以上'''))
+
+    try:
+        assert dir_.find('高雄市鳳山區華山街191號') == '830029'
+        dir_.load_override_csv(io.StringIO(header+'830030,高雄市,鳳山區,華山街,單 189巷以上'))
+        assert dir_.find('高雄市鳳山區華山街191號') == '830030'
+        # the order of the rules is unchanged
+        assert dir_.find('高雄市鳳山區華山街195號') == '830351'
+        # an override of no rule is stale
+        with pytest.raises(ValueError):
+            dir_.load_override_csv(io.StringIO(header+'830030,高雄市,鳳山區,華山街,單 190巷以上'))
+    finally:
+        dir_.close()
+
+def test_overrides_csv():
+
+    # Every rule of a range or a whole road which the CSV of Chunghwa Post gives
+    # several ZIP codes must be in the overrides, by the answers of its API.
+
+    import csv
+    from zipcodetw import _chp_csv_path, _overrides_csv_path
+
+    with open(_chp_csv_path, encoding='utf-8', newline='') as f:
+        header, *rows = csv.reader(f)
+    with open(_overrides_csv_path, encoding='utf-8', newline='') as f:
+        overrides_header, *override_rows = csv.reader(f)
+
+    assert overrides_header == header
+
+    rule_zipcodes_map = {}
+    for zipcode, *rule in rows:
+        rule_zipcodes_map.setdefault(tuple(rule), set()).add(zipcode)
+    duplicated = {
+        rule: zipcodes for rule, zipcodes in rule_zipcodes_map.items()
+        if len(zipcodes) > 1
+    }
+
+    overrides = {tuple(rule): zipcode for zipcode, *rule in override_rows}
+    assert len(overrides) == len(override_rows)
+    assert set(overrides) == {
+        rule for rule in duplicated
+        if not Rule(''.join(rule), ''.join(rule[:-1])).is_single_no()
+    }
+    for rule, zipcode in overrides.items():
+        assert zipcode in duplicated[rule], rule
+
+    def to_lines(rows):
+        f = io.StringIO()
+        csv.writer(f).writerows([header, *rows])
+        return io.StringIO(f.getvalue())
+
+    heads = {rule[:-1] for rule in duplicated}
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(to_lines(row for row in rows if tuple(row[1:-1]) in heads))
+    dir_.load_override_csv(to_lines(override_rows))
+
+    try:
+        for addr_str, zipcode in [
+            # the API gives the smallest one of a single number
+            ('臺北市大安區羅斯福路四段1號', '106216'),
+            ('新北市淡水區英專路151號', '251301'),
+            ('臺中市西屯區臺灣大道四段1650號', '407219'),
+            ('彰化縣員林市惠明街319號', '510203'),
+            ('南投縣魚池鄉秀水路233號', '555201'),
+            ('雲林縣虎尾鎮明正路38號', '632201'),
+            ('臺南市新營區大同路55號', '730211'),
+            ('臺南市新營區民治路36號', '730201'),
+            # the overrides
+            ('新北市板橋區民生路一段6號', '220078'),
+            ('新北市板橋區民生路一段26號', '220078'),
+            ('高雄市鳳山區明昌街1號', '830023'),
+            ('高雄市鳳山區華山街191號', '830030'),
+            ('高雄市鳳山區華山街195號', '830351'),
+            ('高雄市鳳山區華山街234巷1號', '830030'),
+            ('高雄市鳳山區華山街260號', '830352'),
+            ('高雄市鳳山區華山街300號', '830030'),
+        ]:
+            assert dir_.find(addr_str) == zipcode, addr_str
+    finally:
+        dir_.close()
+
 def test_find_variant_ke():
 
     # 壳 is written as 殼 by the post office
