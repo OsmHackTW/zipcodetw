@@ -74,3 +74,11 @@ Five fallbacks cover roads that aren't in the directory (issues #5 and #6). If a
 - `zipcodetw/README.md` (in Chinese) explains to people how the three CSVs work together: the more specific rule wins whatever its file, then the load order (the CSV, then the supplement); the overrides only change ZIP codes. Keep its counts and precedence table up to date.
 - Updating the data means adding the new CSV, its supplement and its overrides (recheck the rules of the old ones), updating the four filenames in `zipcodetw/__init__.py`, and bumping `version` in `setup.py` and the changelog in `README.md`. `scripts/dbf_tmp.py` is a one-off converter from the post office's DBF dump to CSV.
 - `zipcodetw/variants.csv` (columns `variant,standard,note,area`; `note` and `area` are optional) is the variant-character dictionary, loaded once when `zipcodetw.util` is imported by `load_variants_csv`. A variant may be more than one character (`槺榔`→`康榔`); longer variants are replaced first (`山霸畑`→`山霸田`, though `畑`→`煙`). A row with an `area` (a district) overrides the one without it when the address has that district: `畓` is `隙` in `岡山區` (`山隙路`) but `沓` elsewhere (`山沓路` of 小港區). Don't trust the post office's API for such a character: asked for `岡山區…山畓路`, it answers with 小港區. A missing header, a bad row, a duplicate variant (of the same area), an area that doesn't end with `鄉鎮市區`, an area's variant that has no row for everywhere, a variant with a character the normalization already handles (spaces, commas, `-`, `~`, full-width digits, Chinese numerals), or a standard form that itself contains a variant raises `ValueError` at import. Quote a `note` that contains a comma. It is applied to both the CSV and the query, so after editing it delete and rebuild the `.db`.
+
+## Commits
+
+Follow the existing commit message format in `git log`:
+
+- Subject line: `<type>: <short lowercase imperative summary>` (e.g., `perf:`, `fix:`, `docs:`, `refactor:`, `chore:`, `ci:`), without a trailing period.
+- Body (when needed): concise paragraphs or a bullet list summarizing what changed, why, and key verification notes.
+- Trailer (every commit): end with a blank line followed by `Assisted-by: <Model Name>`, using the human-readable name of the model currently in use (e.g., `Assisted-by: Gemini 4 Neon`).
