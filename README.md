@@ -73,22 +73,15 @@ It works on macOS, but there are some things to know:
 
 1. The Python of macOS itself, `/usr/bin/python3`, is too old. It requires
    Python 3.13 or later.
-2. A forked process may crash (`SIGSEGV`) if your Python uses the SQLite of
-   macOS and `zipcodetw.find` was called before the fork, e.g. `gunicorn
-   --preload` with an app which calls it while loading. It is a problem of the
-   SQLite of macOS, and older versions of this package have it too. Threads and
-   `multiprocessing` with `spawn`, its default on macOS, are fine. To avoid it,
-   either
-   - don't call `zipcodetw.find` before the fork; `Directory.close` doesn't
-     help; or
-   - use a Python which has its own SQLite, e.g. the 3.14 installed by `uv`.
-
-   It depends on how your Python was built, not on its version. It uses the
-   SQLite of macOS if this command prints anything:
-
-   ```console
-   $ python -c "import sys, _sqlite3, subprocess; subprocess.run(['otool', '-L', getattr(_sqlite3, '__file__', None) or sys.executable])" | grep /usr/lib/libsqlite3
-   ```
+2. If your Python uses the SQLite of macOS (`/usr/lib/libsqlite3.dylib`), calling
+   it directly in a forked process after `zipcodetw.find` was called before the
+   fork (e.g. `gunicorn --preload`) would crash (`SIGSEGV`). To avoid that crash,
+   on macOS a forked child automatically switches a file-backed index to a small
+   helper subprocess (and an in-memory index to a pure-Python snapshot taken
+   before the fork). Queries in the forked child still work, with a small
+   one-time startup overhead when it first reads from disk; non-forked
+   processes, threads, and `multiprocessing` with `spawn` (macOS's default) are
+   unaffected.
 
 3. Open the web demo, `web/zipcodetw_server.py`, at <http://127.0.0.1:5000>
    rather than `localhost`, which may reach the AirPlay Receiver of macOS on the

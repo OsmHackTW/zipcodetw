@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import weakref
 from functools import wraps
@@ -831,6 +832,166 @@ class RuleSet:
 
         return common_zipcode
 
+def _db_path_to_ro_uri(db_path):
+    path = os.path.abspath(os.fspath(db_path)).replace(os.sep, '/')
+    if path.startswith('//'):
+        uri = f'file:{path}'
+    elif path.startswith('/'):
+        uri = f'file://{path}'
+    else:
+        uri = f'file:///{path}'
+    return uri.replace('%', '%25').replace('?', '%3F').replace('#', '%23')+'?mode=ro'
+
+class _StaticRows:
+    __slots__ = ('_rows',)
+
+    def __init__(self, rows):
+        self._rows = rows
+
+    def fetchall(self):
+        return self._rows
+
+class _MemorySnapshotConnection:
+    '''Read-only in-memory snapshot used after os.fork() on macOS, so a
+    forked child never touches an inherited macOS libsqlite3 connection.'''
+
+    __slots__ = ('compiled', 'gradual')
+
+    def __init__(self, compiled, gradual):
+        self.compiled = compiled
+        self.gradual = gradual
+
+    def execute(self, sql, params=()):
+        if 'compiled' in sql:
+            table = self.compiled
+        elif 'gradual' in sql:
+            table = self.gradual
+        else:
+            raise RuntimeError(f'unsupported query on forked :memory: index: {sql!r}')
+
+        if len(params) == 2:
+            low, high = params
+            rows = [(k, v) for k, v in table.items() if low <= k < high]
+        else:
+            key = params[0]
+            rows = [(table[key],)] if key in table else []
+
+        return _StaticRows(rows)
+
+    def close(self):
+        self.compiled = {}
+        self.gradual = {}
+
+# Helper run in a fresh exec'd Python subprocess on macOS after os.fork().
+# Calling macOS's system /usr/lib/libsqlite3.dylib in a forked child without
+# exec() can SIGSEGV; running sqlite3 in a spawned helper avoids that crash.
+_SQLITE_HELPER_SCRIPT = r'''
+import json, sqlite3, sys
+
+sys.stdin.reconfigure(encoding='utf-8')
+sys.stdout.reconfigure(encoding='utf-8')
+
+target, mode = sys.argv[1], sys.argv[2]
+try:
+    conn = sqlite3.connect(target, uri=(mode == 'ro'))
+    if mode == 'ro' and not conn.execute(
+        "select 1 from sqlite_master where name = 'compiled';"
+    ).fetchone():
+        conn.close()
+        sys.stdout.write(json.dumps({'error': 'OldIndex'}) + '\n')
+        sys.stdout.flush()
+        sys.exit(0)
+except sqlite3.OperationalError as e:
+    sys.stdout.write(json.dumps({'error': 'OperationalError', 'message': str(e)}) + '\n')
+    sys.stdout.flush()
+    sys.exit(0)
+
+sys.stdout.write(json.dumps({'ok': True}) + '\n')
+sys.stdout.flush()
+
+for line in sys.stdin:
+    req = json.loads(line)
+    try:
+        rows = conn.execute(req['sql'], req['params']).fetchall()
+    except sqlite3.Error as e:
+        sys.stdout.write(json.dumps({'error': type(e).__name__, 'message': str(e)}) + '\n')
+    else:
+        sys.stdout.write(json.dumps({'rows': rows}, ensure_ascii=False) + '\n')
+    sys.stdout.flush()
+
+conn.close()
+'''
+
+class _SubprocessConnection:
+    '''SQLite query proxy backed by a clean exec'd helper subprocess, used in
+    forked processes on macOS so they never call into macOS libsqlite3.'''
+
+    __slots__ = ('_proc',)
+
+    def __init__(self, db_path, read_only=True):
+        import subprocess
+
+        target = _db_path_to_ro_uri(db_path) if read_only else os.fspath(db_path)
+        mode = 'ro' if read_only else 'rw'
+        self._proc = subprocess.Popen(
+            [sys.executable, '-I', '-c', _SQLITE_HELPER_SCRIPT, target, mode],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            encoding='utf-8',
+        )
+
+        line = self._proc.stdout.readline()
+        if not line:
+            self.close()
+            raise sqlite3.OperationalError(f'unable to open database file: {db_path}')
+
+        resp = json.loads(line)
+        if 'error' in resp:
+            self.close()
+            if resp['error'] == 'OldIndex':
+                raise RuntimeError(
+                    f'{db_path} is not an index of this version; delete it and '
+                    'build it by python -m zipcodetw.builder'
+                )
+            raise sqlite3.OperationalError(resp.get('message', ''))
+
+    def execute(self, sql, params=()):
+        proc = self._proc
+        if proc is None:
+            raise sqlite3.ProgrammingError('Cannot operate on a closed database.')
+        proc.stdin.write(json.dumps({'sql': sql, 'params': list(params)}, ensure_ascii=False)+'\n')
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        if not line:
+            self.close()
+            raise sqlite3.OperationalError('sqlite helper process terminated unexpectedly')
+        resp = json.loads(line)
+        if 'error' in resp:
+            err_cls = getattr(sqlite3, resp['error'], sqlite3.DatabaseError)
+            raise err_cls(resp.get('message', ''))
+        return _StaticRows([tuple(row) for row in resp['rows']])
+
+    def close(self):
+        proc = self._proc
+        if proc is None:
+            return
+        self._proc = None
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+            proc.wait()
+
 class Directory:
 
     @staticmethod
@@ -865,6 +1026,7 @@ class Directory:
         self.lock = threading.RLock()
         self.conn = None
         self._finalizer = None
+        self._memory_snapshot = None
         self._clear_cache()
         Directory._directories.add(self)
 
@@ -883,17 +1045,16 @@ class Directory:
             self.conn = self._finalizer = None
             self._clear_cache()
 
-    def _open(self, read_only):
+    def _open(self, read_only, for_query=False):
+
+        if sys.platform == 'darwin' and Directory._in_forked_child and for_query and self.db_path != ':memory:':
+            conn = _SubprocessConnection(self.db_path, read_only=read_only)
+            self.conn = conn
+            self._finalizer = weakref.finalize(self, conn.close)
+            return
 
         if read_only:
-            path = os.path.abspath(os.fspath(self.db_path)).replace(os.sep, '/')
-            if path.startswith('//'):
-                uri = f'file:{path}'
-            elif path.startswith('/'):
-                uri = f'file://{path}'
-            else:
-                uri = f'file:///{path}'
-            uri = uri.replace('%', '%25').replace('?', '%3F').replace('#', '%23')+'?mode=ro'
+            uri = _db_path_to_ro_uri(self.db_path)
             conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
         else:
             conn = sqlite3.connect(self.db_path, check_same_thread=False)
@@ -916,23 +1077,70 @@ class Directory:
         with self.lock:
 
             if self.conn is None:
-                self._open(read_only=not self.keep_alive)
+                self._open(read_only=not self.keep_alive, for_query=True)
 
             return self.conn.execute(sql, params).fetchall()
 
     # every directory, for a forked process
     _directories = weakref.WeakSet()
     _inherited_conns = []
+    _in_forked_child = False
+
+    @staticmethod
+    def _before_fork():
+        '''On macOS, snapshot an in-memory SQLite index into plain dicts before
+        forking, because macOS libsqlite3 may crash with SIGSEGV if touched in
+        the forked child.'''
+
+        for dir_ in list(Directory._directories):
+            if dir_.db_path == ':memory:' and isinstance(dir_.conn, sqlite3.Connection):
+                if dir_.lock.acquire(blocking=False):
+                    try:
+                        tables = {
+                            row[0]
+                            for row in dir_.conn.execute(
+                                "select name from sqlite_master where type = 'table';"
+                            )
+                        }
+                        compiled = (
+                            dict(dir_.conn.execute('select addr_str, rules from compiled;'))
+                            if 'compiled' in tables else {}
+                        )
+                        gradual = (
+                            dict(dir_.conn.execute('select addr_str, zipcode from gradual;'))
+                            if 'gradual' in tables else {}
+                        )
+                        dir_._memory_snapshot = (compiled, gradual)
+                    finally:
+                        dir_.lock.release()
+
+    @staticmethod
+    def _after_fork_in_parent():
+        for dir_ in list(Directory._directories):
+            dir_._memory_snapshot = None
 
     @staticmethod
     def _after_fork_in_child():
         '''A connection must not be used, nor closed, in a forked process, and
         the lock may be held by a thread which doesn't exist there. An in-memory
-        index has no file to share, and is lost without its connection.'''
+        index has no file to share, and is lost without its connection; on macOS
+        it switches to the pure-Python snapshot taken before the fork.'''
+
+        Directory._in_forked_child = True
 
         for dir_ in list(Directory._directories):
             dir_.lock = threading.RLock()
-            if dir_.conn is not None and dir_.db_path != ':memory:':
+            if sys.platform == 'darwin':
+                if dir_.conn is not None and not isinstance(dir_.conn, _MemorySnapshotConnection):
+                    dir_._finalizer.detach()
+                    Directory._inherited_conns.append(dir_.conn)
+                    dir_.conn = dir_._finalizer = None
+                if dir_._memory_snapshot is not None:
+                    conn = _MemorySnapshotConnection(*dir_._memory_snapshot)
+                    dir_.conn = conn
+                    dir_._finalizer = weakref.finalize(dir_, conn.close)
+                    dir_._memory_snapshot = None
+            elif dir_.conn is not None and dir_.db_path != ':memory:':
                 dir_._finalizer.detach()
                 Directory._inherited_conns.append(dir_.conn)
                 dir_.conn = dir_._finalizer = None
@@ -1622,5 +1830,11 @@ class Directory:
 
         return ''
 
-if hasattr(os, 'register_at_fork'): # not on Windows
+if sys.platform == 'darwin':
+    os.register_at_fork(
+        before=Directory._before_fork,
+        after_in_parent=Directory._after_fork_in_parent,
+        after_in_child=Directory._after_fork_in_child,
+    )
+elif hasattr(os, 'register_at_fork'): # not on Windows
     os.register_at_fork(after_in_child=Directory._after_fork_in_child)
