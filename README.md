@@ -73,28 +73,41 @@ It works on macOS, but there are some things to know:
 
 1. The Python of macOS itself, `/usr/bin/python3`, is too old. It requires
    Python 3.13 or later.
-2. A forked process may crash (`SIGSEGV`) if your Python uses the SQLite of
-   macOS and `zipcodetw.find` was called before the fork, e.g. `gunicorn
-   --preload` with an app which calls it while loading. It is a problem of the
-   SQLite of macOS, and older versions of this package have it too. Threads and
-   `multiprocessing` with `spawn`, its default on macOS, are fine. To avoid it,
-   either
-   - don't call `zipcodetw.find` before the fork; `Directory.close` doesn't
-     help; or
-   - use a Python which has its own SQLite, e.g. the 3.14 installed by `uv`.
-
-   It depends on how your Python was built, not on its version. It uses the
-   SQLite of macOS if this command prints anything:
-
-   ```console
-   $ python -c "import sys, _sqlite3, subprocess; subprocess.run(['otool', '-L', getattr(_sqlite3, '__file__', None) or sys.executable])" | grep /usr/lib/libsqlite3
-   ```
+2. If your Python uses the SQLite of macOS (`/usr/lib/libsqlite3.dylib`), calling
+   it directly in a forked process after `zipcodetw.find` was called before the
+   fork (e.g. `gunicorn --preload`) would crash (`SIGSEGV`). To avoid that crash,
+   on macOS a forked child automatically switches a file-backed index to a small
+   helper subprocess (and an in-memory index to a pure-Python snapshot taken
+   before the fork). Queries in the forked child still work, with a small
+   one-time startup overhead when it first reads from disk; non-forked
+   processes, threads, and `multiprocessing` with `spawn` (macOS's default) are
+   unaffected.
 
 3. Open the web demo, `web/zipcodetw_server.py`, at <http://127.0.0.1:5000>
    rather than `localhost`, which may reach the AirPlay Receiver of macOS on the
    same port and get a 403.
 
 ## Changelog
+
+### v0.7.1
+
+1. `zipcodetw.find` is 1.3x to 1.5x faster than v0.7.0 (16x to 35x faster than
+   v0.6.5), and the first call after import is 3x to 5x faster by avoiding
+   `pathlib` and optimizing `find_tokens`, `rejoin_village`, `RuleSet`, and
+   `encode_no`.
+2. Compacted the `compiled` table format (storing single plain `全` rules as
+   plain ZIP code strings, `±UNBOUNDED` as `null`, and reconstructing match
+   orders from `flags`), shrinking `2606_01.db` from 39.4 MB to 26.7 MB and
+   cutting cache memory usage by ~38–41%. `Directory` now checks SQLite
+   `PRAGMA user_version`, so an index from v0.7.0 must be deleted and built
+   again.
+3. Building the index (`python -m zipcodetw.builder`) is ~2.9x faster (~1.0s
+   instead of ~2.9s) by aggregating `gradual` updates in memory, batching
+   SQLite writes, and avoiding redundant tokenization and normalization.
+4. Made queries after `os.fork()` safe on macOS even when Python links the
+   system `/usr/lib/libsqlite3.dylib`: forked children run file-backed queries
+   via a small helper subprocess and read in-memory indexes from a pre-fork
+   snapshot.
 
 ### v0.7.0
 

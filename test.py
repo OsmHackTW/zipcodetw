@@ -2418,12 +2418,38 @@ def test_directory_without_index(tmp_path):
         Directory(str(db_path)).find('臺北市')
     assert not db_path.exists()
 
-    # an index of an older version
+    # an index of an older version (no compiled table, or an older user_version)
     conn = sqlite3.connect(db_path)
     conn.execute('create table precise (addr_str text, rule_str text, zipcode text);')
     conn.close()
     with pytest.raises(RuntimeError, match='zipcodetw.builder'):
         Directory(str(db_path)).find('臺北市')
+
+    conn = sqlite3.connect(db_path)
+    conn.execute('create table compiled (addr_str text primary key, rules text) without rowid;')
+    conn.close()
+    with pytest.raises(RuntimeError, match='zipcodetw.builder'):
+        Directory(str(db_path)).find('臺北市')
+
+def test_directory_single_whole_rule_with_sub_lane():
+
+    header = 'ZIPCODE,CITY,AREA,ROAD,SCOOP\n'
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(io.StringIO(
+        header+
+        '110001,臺北市,信義區,甲路,全\n'+
+        '110002,臺北市,信義區,甲路1巷,全\n'
+    ))
+    try:
+        # bare road falls through to gradual common prefix
+        assert dir_.find('臺北市信義區甲路') == '11000'
+        # house number and named part match the road's 全 rule
+        assert dir_.find('臺北市信義區甲路5號') == '110001'
+        assert dir_.find('臺北市信義區甲路文中巷') == '110001'
+        # the sub-lane matches its own 全 rule
+        assert dir_.find('臺北市信義區甲路1巷5號') == '110002'
+    finally:
+        dir_.close()
 
 def test_directory_limits_cache(tmp_path, monkeypatch):
 
@@ -2466,18 +2492,17 @@ def test_directory_in_threads(tmp_path):
     finally:
         dir_.close()
 
-# The SQLite of macOS itself may crash in a forked process, as it logs by os_log.
-needs_safe_fork = pytest.mark.skipif(
-    not hasattr(os, 'fork') or sys.platform == 'darwin',
-    reason='needs a safe fork'
+needs_fork = pytest.mark.skipif(
+    not hasattr(os, 'fork'),
+    reason='needs os.fork'
 )
 
-@needs_safe_fork
+@needs_fork
 @pytest.mark.filterwarnings('ignore::DeprecationWarning')
 def test_directory_after_fork(tmp_path):
     check_directory_after_fork(make_index(tmp_path))
 
-@needs_safe_fork
+@needs_fork
 @pytest.mark.filterwarnings('ignore::DeprecationWarning')
 def test_directory_in_memory_after_fork():
 
@@ -2489,7 +2514,70 @@ def test_directory_in_memory_after_fork():
         if pid == 0:
             is_ok = False
             try:
-                is_ok = dir_.find('臺北市信義區市府路4號') == '110002'
+                is_ok = (
+                    dir_.find('臺北市信義區市府路4號') == '110002' and
+                    dir_.find('臺北市') == '11000'
+                )
+            finally:
+                os._exit(0 if is_ok else 1)
+        assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+    finally:
+        dir_.close()
+
+@needs_fork
+@pytest.mark.filterwarnings('ignore::DeprecationWarning')
+def test_directory_nested_fork_and_errors(tmp_path):
+
+    import sqlite3
+
+    db_path = make_index(tmp_path)
+    missing_path = tmp_path/'missing.db'
+    old_path = tmp_path/'old.db'
+    conn = sqlite3.connect(old_path)
+    conn.execute('create table precise (addr_str text, rule_str text, zipcode text);')
+    conn.close()
+
+    dir_ = Directory(db_path)
+    try:
+        assert dir_.find('臺北市信義區市府路1號') == '110001'
+        pid = os.fork()
+        if pid == 0:
+            is_ok = False
+            try:
+                dir_._clear_cache()
+                assert dir_.find('臺北市信義區市府路4號') == '110002'
+                assert dir_.find('臺北市') == '11000'
+                dir_.close()
+                assert dir_.find('臺北市信義區市府路5號') == '110003'
+
+                # errors in a forked child behave the same as in the parent
+                try:
+                    Directory(str(missing_path)).find('臺北市')
+                except sqlite3.OperationalError:
+                    pass
+                else:
+                    raise AssertionError('expected OperationalError')
+
+                try:
+                    Directory(str(old_path)).find('臺北市')
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError('expected RuntimeError')
+
+                # a second fork from the forked child works as well
+                gpid = os.fork()
+                if gpid == 0:
+                    gok = False
+                    try:
+                        dir_._clear_cache()
+                        gok = dir_.find('臺北市信義區市府路4號') == '110002'
+                        dir_.close()
+                    finally:
+                        os._exit(0 if gok else 1)
+                assert os.waitstatus_to_exitcode(os.waitpid(gpid, 0)[1]) == 0
+                dir_.close()
+                is_ok = True
             finally:
                 os._exit(0 if is_ok else 1)
         assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0

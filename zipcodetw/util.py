@@ -5,11 +5,11 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import weakref
 from functools import wraps
 from os.path import dirname, join
-from pathlib import Path
 
 _variants_csv_path = join(dirname(__file__), 'variants.csv')
 
@@ -249,8 +249,7 @@ class Address:
         return s
 
     @staticmethod
-    def tokenize(addr_str):
-        s = Address.normalize(addr_str)
+    def _tokenize_normalized(s):
         if '樓之' in s:
             s = Address.NO_AFTER_FLOOR_RE.sub('', s)
         # The - of a basement floor is added after the normalization, which
@@ -258,6 +257,10 @@ class Address:
         if '地下' in s:
             s = Address.BASEMENT_FLOOR_RE.sub('-', s)
         return Address.TOKEN_RE.findall(s)
+
+    @staticmethod
+    def tokenize(addr_str):
+        return Address._tokenize_normalized(Address.normalize(addr_str))
 
     def __init__(self, addr_str):
         self.tokens = Address.tokenize(addr_str)
@@ -305,7 +308,14 @@ MAX_SUBNO = (1 << SUBNO_BITS)-1
 UNBOUNDED = 1 << 62
 
 def encode_no(no, subno):
-    return max(min(no << SUBNO_BITS | min(subno, MAX_SUBNO), UNBOUNDED), -UNBOUNDED)
+    if subno > MAX_SUBNO:
+        subno = MAX_SUBNO
+    encoded = (no << SUBNO_BITS) | subno
+    if encoded > UNBOUNDED:
+        return UNBOUNDED
+    if encoded < -UNBOUNDED:
+        return -UNBOUNDED
+    return encoded
 
 class CompiledRule:
     '''A rule which is ready to match, without parsing its string. The index has
@@ -317,6 +327,8 @@ class CompiledRule:
     # it covers the numbers after its tokens, e.g., 單 1號至 9號 or 全, but not
     # 156號 or 1附號, which are about a single number
     IS_RANGE = 4
+    NO_BOUND = 8 # it has no bound, e.g., 全 or 單全
+    RELAXED_RANK_SHIFT = 4 # bits 4..5 store Rule.get_relaxed_rank() (1..3)
 
     # what a rule matches as
     CLAIMS_SUBNO, MATCHED, RELAXED = 1, 2, 3
@@ -340,15 +352,31 @@ class CompiledRule:
         'zipcode',
     )
 
-    def __init__(self, *fields):
-        (
-            self.start, self.last_pos, tokens, self.parity,
-            self.low, self.high, self.relaxed_high,
-            self.claimed_nos, self.floor_range, self.flags, self.orders,
-            self.zipcode,
-        ) = fields
+    def __init__(self, zipcode, parity, low, high, relaxed_high, flags,
+                 start, last_pos, tokens=(), claimed_nos=(), floor_range=None):
+        self.zipcode = zipcode
+        self.parity = parity
+        self.low = -UNBOUNDED if low is None else low
+        self.high = UNBOUNDED if high is None else high
+        self.relaxed_high = UNBOUNDED if relaxed_high is None else relaxed_high
+        self.flags = flags
+        self.start = start
+        self.last_pos = last_pos
         # JSON has no tuple
-        self.tokens = [tuple(token) for token in tokens]
+        self.tokens = [tuple(token) for token in tokens] if tokens else []
+        self.claimed_nos = claimed_nos
+        self.floor_range = floor_range
+
+        pos_bits = 1023-min(last_pos+1, 1023)
+        no_bound = 1 if (flags & CompiledRule.NO_BOUND) else 0
+        relaxed_rank = flags >> CompiledRule.RELAXED_RANK_SHIFT
+        relaxed_top = relaxed_rank if relaxed_rank > Rule.MATCHED else Rule.MATCHED
+        self.orders = (
+            0,
+            ((Rule.MATCHED << 10 | pos_bits) << 2 | Rule.CLAIMS_SUBNO) << 1 | no_bound,
+            ((Rule.MATCHED << 10 | pos_bits) << 2 | Rule.MATCHED) << 1 | no_bound,
+            ((relaxed_top << 10 | pos_bits) << 2 | relaxed_rank) << 1 | no_bound,
+        )
 
     def match(self, tokens):
         '''Return what it matches the tokens of an address as, or None. The
@@ -464,23 +492,32 @@ class Rule(Address):
         return (floor_range, rule_str[:m.start()])
 
     @staticmethod
-    def part(rule_str, head_addr_str=''):
+    def _part(rule_str, head_addr_str='', head_normalized=False):
 
         rule_str = Address.normalize(rule_str)
 
         # The head address is kept as is; it may contain the characters which
         # look like the rule tokens, e.g., 十全二路.
-        head_addr_str = Address.normalize(head_addr_str)
-        if rule_str.startswith(head_addr_str):
-            rule_str = rule_str[len(head_addr_str):]
-        else:
-            head_addr_str = ''
+        if head_addr_str:
+            if not head_normalized:
+                head_addr_str = Address.normalize(head_addr_str)
+            if rule_str.startswith(head_addr_str):
+                rule_str = rule_str[len(head_addr_str):]
+            else:
+                head_addr_str = ''
+
+        if rule_str == '全':
+            return ({'全'}, None, head_addr_str, '')
 
         # the number of the upper bound may be omitted, e.g., 7之1號至之10號
-        rule_str = Rule.OMITTED_NO_RE.sub(r'\1\2\1', rule_str)
+        if '號至之' in rule_str:
+            rule_str = Rule.OMITTED_NO_RE.sub(r'\1\2\1', rule_str)
 
         # The floor condition has its own 以上, 以下 or 至.
-        floor_range, rule_str = Rule.part_floor_range(rule_str)
+        if '樓' in rule_str:
+            floor_range, rule_str = Rule.part_floor_range(rule_str)
+        else:
+            floor_range = None
 
         rule_tokens = set()
 
@@ -502,11 +539,38 @@ class Rule(Address):
 
         addr_str = Rule.RULE_TOKEN_RE.sub(extract, rule_str)
 
+        return (rule_tokens, floor_range, head_addr_str, addr_str)
+
+    @staticmethod
+    def part(rule_str, head_addr_str=''):
+        rule_tokens, floor_range, head_addr_str, addr_str = Rule._part(rule_str, head_addr_str)
         return (rule_tokens, floor_range, head_addr_str+addr_str)
 
-    def __init__(self, rule_str, head_addr_str=''):
-        self.rule_tokens, self.floor_range, addr_str = Rule.part(rule_str, head_addr_str)
-        super().__init__(addr_str)
+    def __init__(self, rule_str, head_addr_str='', *, head_tokens=None, head_normalized=False):
+        self.rule_tokens, self.floor_range, matched_head, tail_addr_str = Rule._part(
+            rule_str, head_addr_str, head_normalized
+        )
+        needs_renormalize = (
+            '附號全' in self.rule_tokens or
+            '附' in tail_addr_str or '臨' in tail_addr_str or '第' in tail_addr_str
+        )
+        if (
+            head_tokens and
+            not needs_renormalize and
+            matched_head == head_addr_str and
+            head_tokens[-1][Address.UNIT] in ('路', '街', '段', '巷', '弄') and
+            (not tail_addr_str or tail_addr_str[0].isdecimal())
+        ):
+            self.tokens = (
+                head_tokens+Address._tokenize_normalized(tail_addr_str)
+                if tail_addr_str else list(head_tokens)
+            )
+        else:
+            addr_str = matched_head+tail_addr_str
+            self.tokens = (
+                Address.tokenize(addr_str)
+                if needs_renormalize else Address._tokenize_normalized(addr_str)
+            )
 
     def __repr__(self):
         return f'Rule({self.flat()+"".join(self.rule_tokens)!r})'
@@ -635,47 +699,67 @@ class Rule(Address):
 
         last_pos = self.get_last_pos()
         len_head_tokens = len(head_tokens)
+        head_tokens_list = head_tokens if isinstance(head_tokens, list) else list(head_tokens)
 
         start = len_head_tokens
         if (
             last_pos < len_head_tokens-1 or
-            self.tokens[:len_head_tokens] != list(head_tokens) or
+            self.tokens[:len_head_tokens] != head_tokens_list or
             # its last token may not be equal, see CompiledRule.match
             (last_pos == len_head_tokens-1 and self.is_single_no())
         ):
             start = 0
 
-        names_subno = any('附號' in rule_token for rule_token in self.rule_tokens)
-        claimed_nos = sorted({
-            no for no, subno in (self.parse(-1), self.parse(-2)) if subno or names_subno
-        })
+        rule_tokens = self.rule_tokens
+        names_subno = any('附號' in rule_token for rule_token in rule_tokens)
+        if names_subno:
+            claimed_nos = sorted({self.parse(-1)[0], self.parse(-2)[0]})
+        else:
+            tokens = self.tokens
+            n_tokens = len(tokens)
+            if (n_tokens >= 1 and tokens[-1][Address.SUBNO]) or (n_tokens >= 2 and tokens[-2][Address.SUBNO]):
+                claimed_nos = sorted({
+                    no for no, subno in (self.parse(-1), self.parse(-2)) if subno
+                })
+            else:
+                claimed_nos = []
 
         parity = None
         low, high, relaxed_high = self.get_no_range()
-        if '單' in self.rule_tokens:
+        if '單' in rule_tokens:
             parity = 1
-        if '雙' in self.rule_tokens:
+        if '雙' in rule_tokens:
             parity = 0
 
         flags = 0
-        if not self.rule_tokens:
+        if not rule_tokens:
             flags |= CompiledRule.IS_BARE
         elif not self.is_of_a_no():
             flags |= CompiledRule.IS_RANGE
-        if self.rule_tokens == {'全'} and self.floor_range is None:
+        if rule_tokens == {'全'} and self.floor_range is None:
             flags |= CompiledRule.IS_WHOLE
+        if last_pos >= len(self.tokens)-1:
+            flags |= CompiledRule.NO_BOUND
+        flags |= self.get_relaxed_rank() << CompiledRule.RELAXED_RANK_SHIFT
+
+        low_c = None if low == -UNBOUNDED else low
+        high_c = None if high == UNBOUNDED else high
+        relaxed_high_c = None if relaxed_high == UNBOUNDED else relaxed_high
+        extra_tokens = self.tokens[start:last_pos+1]
+
+        if (
+            len_head_tokens and
+            start == len_head_tokens and
+            last_pos == len_head_tokens-1 and
+            not extra_tokens and
+            not claimed_nos and
+            self.floor_range is None
+        ):
+            return [zipcode, parity, low_c, high_c, relaxed_high_c, flags]
 
         return [
-            start, last_pos, self.tokens[start:last_pos+1], parity,
-            low, high, relaxed_high,
-            claimed_nos, self.floor_range, flags,
-            [
-                0,
-                self.get_order(Rule.CLAIMS_SUBNO),
-                self.get_order(Rule.MATCHED),
-                self.get_order(self.get_relaxed_rank()),
-            ],
-            zipcode,
+            zipcode, parity, low_c, high_c, relaxed_high_c, flags,
+            start, last_pos, extra_tokens, claimed_nos, self.floor_range,
         ]
 
     def match(self, addr, strict=False):
@@ -687,21 +771,24 @@ class Rule(Address):
             strict and matched_as == CompiledRule.RELAXED
         )
 
+_UNSET = object()
+
 class RuleSet:
     '''The compiled rules of a head address, in the order of the CSV.'''
 
-    __slots__ = ('head_tokens', 'rules', 'ranges', 'lanes', 'others', 'named_part_zipcode')
+    __slots__ = ('head_tokens', 'rules', 'ranges', 'lanes', 'others', '_named_part_zipcode')
 
     def __init__(self, compiled_str):
 
         head_tokens, fields_list = json.loads(compiled_str)
         self.head_tokens = [tuple(token) for token in head_tokens]
-        self.rules = [CompiledRule(*fields) for fields in fields_list]
-        self.named_part_zipcode = self._get_named_part_zipcode()
+        len_head_tokens = len(self.head_tokens)
+        default_last_pos = len_head_tokens-1
+        self._named_part_zipcode = _UNSET
 
         # Sort the rules out by the first token after the head address, so an
         # address is only compared with the ones which may match:
-
+        self.rules = []
         # the ones about the number right after the head address
         self.ranges = []
         # the ones whose next token must have the same number and name, e.g.,
@@ -710,51 +797,117 @@ class RuleSet:
         # the ones which don't start with the head address
         self.others = []
 
-        for i, rule in enumerate(self.rules):
-            if rule.start != len(self.head_tokens):
-                self.others.append((i, rule))
-            elif not rule.tokens:
+        for i, fields in enumerate(fields_list):
+            if len(fields) == 6:
+                rule = CompiledRule(*fields, len_head_tokens, default_last_pos)
+                self.rules.append(rule)
                 self.ranges.append((rule.low, rule.relaxed_high, i, rule))
             else:
-                token = rule.tokens[0]
-                self.lanes.setdefault(token[Address.NO] or token[Address.NAME], []).append((i, rule))
+                rule = CompiledRule(*fields)
+                self.rules.append(rule)
+                if rule.start != len_head_tokens:
+                    self.others.append((i, rule))
+                elif not rule.tokens:
+                    self.ranges.append((rule.low, rule.relaxed_high, i, rule))
+                else:
+                    token = rule.tokens[0]
+                    self.lanes.setdefault(token[Address.NO] or token[Address.NAME], []).append((i, rule))
+
+    @property
+    def named_part_zipcode(self):
+        zipcode = self._named_part_zipcode
+        if zipcode is _UNSET:
+            zipcode = self._named_part_zipcode = self._get_named_part_zipcode()
+        return zipcode
 
     @staticmethod
-    def compile(head_addr_str, rule_str_zipcode_pairs):
-        head_tokens = Address.tokenize(head_addr_str)
-        return json.dumps([head_tokens, [
-            Rule(rule_str, head_addr_str).compile(zipcode, head_tokens)
+    def compile(head_addr_str, rule_str_zipcode_pairs, head_tokens=None):
+        head_normalized = head_tokens is not None
+        if head_tokens is None:
+            head_tokens = Address.tokenize(head_addr_str)
+        compiled_rules = [
+            Rule(
+                rule_str, head_addr_str,
+                head_tokens=head_tokens, head_normalized=head_normalized,
+            ).compile(zipcode, head_tokens)
             for rule_str, zipcode in rule_str_zipcode_pairs
-        ]], ensure_ascii=False, separators=(',', ':'))
+        ]
+        # Most roads (~78%) have a single plain 全 rule; store just the ZIP
+        # code string instead of a full JSON RuleSet.
+        if len(compiled_rules) == 1:
+            rule = compiled_rules[0]
+            if (
+                len(rule) == 6 and
+                rule[1] is None and rule[2] is None and rule[3] is None and rule[4] is None and
+                (rule[5] & CompiledRule.IS_WHOLE) and
+                rule[0] and rule[0][0] != '['
+            ):
+                return rule[0]
+        return json.dumps([head_tokens, compiled_rules], ensure_ascii=False, separators=(',', ':'))
 
     def get_zipcode(self, tokens):
         '''Get the ZIP code of the rule which matches the tokens of an address
         the best, or None.'''
 
-        len_head_tokens = len(self.head_tokens)
-        candidates = list(self.others)
+        best_order = 1 << 30
+        best_i = 0
+        best_zipcode = None
 
+        len_head_tokens = len(self.head_tokens)
         if tokens[:len_head_tokens] == self.head_tokens:
 
             if len(tokens) > len_head_tokens:
                 token = tokens[len_head_tokens]
                 no, subno = parse_no(token)
-                candidates += self.lanes.get(token[Address.NO] or token[Address.NAME], [])
+                lane_rules = self.lanes.get(token[Address.NO] or token[Address.NAME]) if self.lanes else None
             else:
                 no = subno = 0
+                lane_rules = None
 
-            encoded_no = encode_no(no, subno)
-            candidates += [
-                (i, rule) for low, high, i, rule in self.ranges if low <= encoded_no <= high
-            ]
+            # Rules in self.ranges already match head_tokens and have no extra
+            # tokens, so match them directly with the parsed number and in
+            # ascending CSV order (earlier i wins equal orders).
+            if self.ranges:
+                encoded_no = encode_no(no, subno)
+                floor = None
+                for low, relaxed_high, i, rule in self.ranges:
+                    if low <= encoded_no <= relaxed_high:
+                        if not encoded_no and not (rule.flags & CompiledRule.IS_BARE):
+                            continue
+                        if rule.parity is not None and (no & 1) != rule.parity:
+                            continue
+                        floor_range = rule.floor_range
+                        if floor_range is not None:
+                            if floor is None:
+                                floor = get_floor(tokens, len_head_tokens)
+                            fl_low, fl_high = floor_range
+                            if (fl_low is not None and floor < fl_low) or (fl_high is not None and floor > fl_high):
+                                continue
+                        if encoded_no > rule.high:
+                            matched_as = CompiledRule.RELAXED
+                        elif subno and rule.claimed_nos and no in rule.claimed_nos:
+                            matched_as = CompiledRule.CLAIMS_SUBNO
+                        else:
+                            matched_as = CompiledRule.MATCHED
+                        order = rule.orders[matched_as]
+                        if order < best_order:
+                            best_order, best_i, best_zipcode = order, i, rule.zipcode
 
-        best_order, best_zipcode = None, None
-        for i, rule in candidates:
-            matched_as = rule.match(tokens)
-            if matched_as is not None:
-                order = (rule.orders[matched_as], i)
-                if best_order is None or order < best_order:
-                    best_order, best_zipcode = order, rule.zipcode
+            if lane_rules:
+                for i, rule in lane_rules:
+                    matched_as = rule.match(tokens)
+                    if matched_as is not None:
+                        order = rule.orders[matched_as]
+                        if order < best_order or (order == best_order and i < best_i):
+                            best_order, best_i, best_zipcode = order, i, rule.zipcode
+
+        if self.others:
+            for i, rule in self.others:
+                matched_as = rule.match(tokens)
+                if matched_as is not None:
+                    order = rule.orders[matched_as]
+                    if order < best_order or (order == best_order and i < best_i):
+                        best_order, best_i, best_zipcode = order, i, rule.zipcode
 
         return best_zipcode
 
@@ -780,6 +933,164 @@ class RuleSet:
 
         return common_zipcode
 
+def _db_path_to_ro_uri(db_path):
+    path = os.path.abspath(os.fspath(db_path)).replace(os.sep, '/')
+    if path.startswith('//'):
+        uri = f'file:{path}'
+    elif path.startswith('/'):
+        uri = f'file://{path}'
+    else:
+        uri = f'file:///{path}'
+    return uri.replace('%', '%25').replace('?', '%3F').replace('#', '%23')+'?mode=ro'
+
+class _StaticRows:
+    __slots__ = ('_rows',)
+
+    def __init__(self, rows):
+        self._rows = rows
+
+    def fetchall(self):
+        return self._rows
+
+class _MemorySnapshotConnection:
+    '''Read-only in-memory snapshot used after os.fork() on macOS, so a
+    forked child never touches an inherited macOS libsqlite3 connection.'''
+
+    __slots__ = ('compiled', 'gradual')
+
+    def __init__(self, compiled, gradual):
+        self.compiled = compiled
+        self.gradual = gradual
+
+    def execute(self, sql, params=()):
+        if 'compiled' in sql:
+            table = self.compiled
+        elif 'gradual' in sql:
+            table = self.gradual
+        else:
+            raise RuntimeError(f'unsupported query on forked :memory: index: {sql!r}')
+
+        if len(params) == 2:
+            low, high = params
+            rows = [(k, v) for k, v in table.items() if low <= k < high]
+        else:
+            key = params[0]
+            rows = [(table[key],)] if key in table else []
+
+        return _StaticRows(rows)
+
+    def close(self):
+        self.compiled = {}
+        self.gradual = {}
+
+# Helper run in a fresh exec'd Python subprocess on macOS after os.fork().
+# Calling macOS's system /usr/lib/libsqlite3.dylib in a forked child without
+# exec() can SIGSEGV; running sqlite3 in a spawned helper avoids that crash.
+_SQLITE_HELPER_SCRIPT = r'''
+import json, sqlite3, sys
+
+sys.stdin.reconfigure(encoding='utf-8')
+sys.stdout.reconfigure(encoding='utf-8')
+
+target, mode, index_version = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    conn = sqlite3.connect(target, uri=(mode == 'ro'))
+    if mode == 'ro' and conn.execute('pragma user_version;').fetchone()[0] != index_version:
+        conn.close()
+        sys.stdout.write(json.dumps({'error': 'OldIndex'}) + '\n')
+        sys.stdout.flush()
+        sys.exit(0)
+except sqlite3.OperationalError as e:
+    sys.stdout.write(json.dumps({'error': 'OperationalError', 'message': str(e)}) + '\n')
+    sys.stdout.flush()
+    sys.exit(0)
+
+sys.stdout.write(json.dumps({'ok': True}) + '\n')
+sys.stdout.flush()
+
+for line in sys.stdin:
+    req = json.loads(line)
+    try:
+        rows = conn.execute(req['sql'], req['params']).fetchall()
+    except sqlite3.Error as e:
+        sys.stdout.write(json.dumps({'error': type(e).__name__, 'message': str(e)}) + '\n')
+    else:
+        sys.stdout.write(json.dumps({'rows': rows}, ensure_ascii=False) + '\n')
+    sys.stdout.flush()
+
+conn.close()
+'''
+
+class _SubprocessConnection:
+    '''SQLite query proxy backed by a clean exec'd helper subprocess, used in
+    forked processes on macOS so they never call into macOS libsqlite3.'''
+
+    __slots__ = ('_proc',)
+
+    def __init__(self, db_path, read_only=True, index_version=0):
+        import subprocess
+
+        target = _db_path_to_ro_uri(db_path) if read_only else os.fspath(db_path)
+        mode = 'ro' if read_only else 'rw'
+        self._proc = subprocess.Popen(
+            [sys.executable, '-I', '-c', _SQLITE_HELPER_SCRIPT, target, mode, str(index_version)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            encoding='utf-8',
+        )
+
+        line = self._proc.stdout.readline()
+        if not line:
+            self.close()
+            raise sqlite3.OperationalError(f'unable to open database file: {db_path}')
+
+        resp = json.loads(line)
+        if 'error' in resp:
+            self.close()
+            if resp['error'] == 'OldIndex':
+                raise RuntimeError(
+                    f'{db_path} is not an index of this version; delete it and '
+                    'build it by python -m zipcodetw.builder'
+                )
+            raise sqlite3.OperationalError(resp.get('message', ''))
+
+    def execute(self, sql, params=()):
+        proc = self._proc
+        if proc is None:
+            raise sqlite3.ProgrammingError('Cannot operate on a closed database.')
+        proc.stdin.write(json.dumps({'sql': sql, 'params': list(params)}, ensure_ascii=False)+'\n')
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        if not line:
+            self.close()
+            raise sqlite3.OperationalError('sqlite helper process terminated unexpectedly')
+        resp = json.loads(line)
+        if 'error' in resp:
+            err_cls = getattr(sqlite3, resp['error'], sqlite3.DatabaseError)
+            raise err_cls(resp.get('message', ''))
+        return _StaticRows([tuple(row) for row in resp['rows']])
+
+    def close(self):
+        proc = self._proc
+        if proc is None:
+            return
+        self._proc = None
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+            proc.wait()
+
 class Directory:
 
     @staticmethod
@@ -796,6 +1107,10 @@ class Directory:
             i += 1
 
         return str_a[:i]
+
+    # Bump whenever the compiled table format changes so older .db files fail
+    # loudly instead of mis-decoding rules.
+    INDEX_VERSION = 2
 
     # The most areas, e.g., 臺北市信義區, to keep in the memory; the post office
     # has 371.
@@ -814,6 +1129,7 @@ class Directory:
         self.lock = threading.RLock()
         self.conn = None
         self._finalizer = None
+        self._memory_snapshot = None
         self._clear_cache()
         Directory._directories.add(self)
 
@@ -832,10 +1148,16 @@ class Directory:
             self.conn = self._finalizer = None
             self._clear_cache()
 
-    def _open(self, read_only):
+    def _open(self, read_only, for_query=False):
+
+        if sys.platform == 'darwin' and Directory._in_forked_child and for_query and self.db_path != ':memory:':
+            conn = _SubprocessConnection(self.db_path, read_only=read_only, index_version=Directory.INDEX_VERSION)
+            self.conn = conn
+            self._finalizer = weakref.finalize(self, conn.close)
+            return
 
         if read_only:
-            uri = Path(self.db_path).absolute().as_uri()+'?mode=ro'
+            uri = _db_path_to_ro_uri(self.db_path)
             conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
         else:
             conn = sqlite3.connect(self.db_path, check_same_thread=False)
@@ -844,9 +1166,7 @@ class Directory:
         # it is closed with the directory, or at exit
         self._finalizer = weakref.finalize(self, conn.close)
 
-        if read_only and not conn.execute(
-            "select 1 from sqlite_master where name = 'compiled';"
-        ).fetchone():
+        if read_only and conn.execute('pragma user_version;').fetchone()[0] != Directory.INDEX_VERSION:
             self.close()
             raise RuntimeError(
                 f'{self.db_path} is not an index of this version; delete it and '
@@ -858,23 +1178,70 @@ class Directory:
         with self.lock:
 
             if self.conn is None:
-                self._open(read_only=not self.keep_alive)
+                self._open(read_only=not self.keep_alive, for_query=True)
 
             return self.conn.execute(sql, params).fetchall()
 
     # every directory, for a forked process
     _directories = weakref.WeakSet()
     _inherited_conns = []
+    _in_forked_child = False
+
+    @staticmethod
+    def _before_fork():
+        '''On macOS, snapshot an in-memory SQLite index into plain dicts before
+        forking, because macOS libsqlite3 may crash with SIGSEGV if touched in
+        the forked child.'''
+
+        for dir_ in list(Directory._directories):
+            if dir_.db_path == ':memory:' and isinstance(dir_.conn, sqlite3.Connection):
+                if dir_.lock.acquire(blocking=False):
+                    try:
+                        tables = {
+                            row[0]
+                            for row in dir_.conn.execute(
+                                "select name from sqlite_master where type = 'table';"
+                            )
+                        }
+                        compiled = (
+                            dict(dir_.conn.execute('select addr_str, rules from compiled;'))
+                            if 'compiled' in tables else {}
+                        )
+                        gradual = (
+                            dict(dir_.conn.execute('select addr_str, zipcode from gradual;'))
+                            if 'gradual' in tables else {}
+                        )
+                        dir_._memory_snapshot = (compiled, gradual)
+                    finally:
+                        dir_.lock.release()
+
+    @staticmethod
+    def _after_fork_in_parent():
+        for dir_ in list(Directory._directories):
+            dir_._memory_snapshot = None
 
     @staticmethod
     def _after_fork_in_child():
         '''A connection must not be used, nor closed, in a forked process, and
         the lock may be held by a thread which doesn't exist there. An in-memory
-        index has no file to share, and is lost without its connection.'''
+        index has no file to share, and is lost without its connection; on macOS
+        it switches to the pure-Python snapshot taken before the fork.'''
+
+        Directory._in_forked_child = True
 
         for dir_ in list(Directory._directories):
             dir_.lock = threading.RLock()
-            if dir_.conn is not None and dir_.db_path != ':memory:':
+            if sys.platform == 'darwin':
+                if dir_.conn is not None and not isinstance(dir_.conn, _MemorySnapshotConnection):
+                    dir_._finalizer.detach()
+                    Directory._inherited_conns.append(dir_.conn)
+                    dir_.conn = dir_._finalizer = None
+                if dir_._memory_snapshot is not None:
+                    conn = _MemorySnapshotConnection(*dir_._memory_snapshot)
+                    dir_.conn = conn
+                    dir_._finalizer = weakref.finalize(dir_, conn.close)
+                    dir_._memory_snapshot = None
+            elif dir_.conn is not None and dir_.db_path != ':memory:':
                 dir_._finalizer.detach()
                 Directory._inherited_conns.append(dir_.conn)
                 dir_.conn = dir_._finalizer = None
@@ -906,9 +1273,12 @@ class Directory:
             ) without rowid;
         ''')
 
-    def compile_rules(self, addr_strs):
+        self.cur.execute(f'pragma user_version = {Directory.INDEX_VERSION};')
+
+    def compile_rules(self, addr_strs, head_tokens_by_addr=None):
         '''Compile the rules of the head addresses again.'''
 
+        compiled_rows = []
         for addr_str in addr_strs:
             self.cur.execute('''
                 select   rule_str, zipcode
@@ -917,9 +1287,13 @@ class Directory:
                 -- The rules may overlap; keep them in the order of the CSV.
                 order by rowid;
             ''', (addr_str,))
-            self.cur.execute('replace into compiled values (?, ?);', (
-                addr_str, RuleSet.compile(addr_str, self.cur.fetchall())
+            head_tokens = head_tokens_by_addr.get(addr_str) if head_tokens_by_addr else None
+            compiled_rows.append((
+                addr_str, RuleSet.compile(addr_str, self.cur.fetchall(), head_tokens)
             ))
+
+        if compiled_rows:
+            self.cur.executemany('replace into compiled values (?, ?);', compiled_rows)
 
     def put_precise(self, addr_str, rule_str, zipcode):
 
@@ -952,14 +1326,29 @@ class Directory:
 
         return self.cur.rowcount
 
+    @staticmethod
+    def _build_head_info(head_addr_str):
+        tokens = Address.tokenize(head_addr_str)
+        parts = [name+unit if name else no+subno+unit for no, subno, name, unit in tokens]
+        addr_str = ''.join(parts)
+        len_tokens = len(parts)
+        gradual_keys = [
+            ''.join(parts[f:l+1])
+            for f in range(len_tokens)
+            for l in range(f, len_tokens)
+        ]
+        if len_tokens >= 3:
+            gradual_keys.append(parts[0]+parts[2])
+        return (addr_str, tokens, tuple(dict.fromkeys(gradual_keys)))
+
     def put(self, head_addr_str, tail_rule_str, zipcode):
 
-        addr = Address(head_addr_str)
+        addr_str, _, gradual_keys = Directory._build_head_info(head_addr_str)
 
         # (a, b, c)
 
         rule_str = head_addr_str+tail_rule_str
-        is_new = self.put_precise(addr.flat(), rule_str, zipcode)
+        is_new = self.put_precise(addr_str, rule_str, zipcode)
 
         # The post office gives several ZIP codes to a same rule. Its API gives
         # the smallest one of a single number, e.g., 大同路55號; otherwise the
@@ -969,23 +1358,13 @@ class Directory:
                 update precise
                 set    zipcode = min(zipcode, ?)
                 where  addr_str = ? and rule_str = ?;
-            ''', (zipcode, addr.flat(), rule_str))
+            ''', (zipcode, addr_str, rule_str))
 
         # (a, b, c) -> (a,); (a, b); (a, b, c); (b,); (b, c); (c,)
+        for key in gradual_keys:
+            self.put_gradual(key, zipcode)
 
-        len_tokens = len(addr)
-        for f in range(len_tokens):
-            for l in range(f, len_tokens):
-                self.put_gradual(
-                    addr.flat(f, l+1),
-                    zipcode
-                )
-
-        if len_tokens >= 3:
-            # (a, b, c, d) -> (a, c)
-            self.put_gradual(addr.pick_to_flat(0, 2), zipcode)
-
-        return addr.flat()
+        return addr_str
 
     def within_a_transaction(method):
 
@@ -1027,17 +1406,125 @@ class Directory:
         lines_iter = iter(chp_csv_lines)
         next(lines_iter)
 
-        # a dict keeps the order
-        head_addr_strs = {}
-        for row in csv.reader(lines_iter):
+        was_empty = self.cur.execute('select 1 from precise limit 1;').fetchone() is None
+        has_gradual = (
+            not was_empty or
+            self.cur.execute('select 1 from gradual limit 1;').fetchone() is not None
+        )
 
-            head_addr_strs[self.put(
-                ''.join(row[1:-1]),
-                row[-1],
-                row[0],
-            )] = None
+        head_cache = {}
+        head_tokens_by_addr = {}
+        gradual_updates = {}
+        get_common_part = Directory.get_common_part
 
-        self.compile_rules(head_addr_strs)
+        if was_empty:
+
+            precise_map = {}
+            precise_rows = []
+            rules_by_addr = {}
+
+            for row in csv.reader(lines_iter):
+                zipcode = row[0]
+                head_addr_str = ''.join(row[1:-1])
+                tail_rule_str = row[-1]
+
+                head_info = head_cache.get(head_addr_str)
+                if head_info is None:
+                    head_info = head_cache[head_addr_str] = Directory._build_head_info(head_addr_str)
+                    addr_str, tokens, _ = head_info
+                    if '-' not in addr_str:
+                        head_tokens_by_addr[addr_str] = tokens
+
+                addr_str, _, gradual_keys = head_info
+                rule_str = head_addr_str+tail_rule_str
+                key = (addr_str, rule_str)
+                idx = precise_map.get(key)
+                if idx is None:
+                    idx = len(precise_rows)
+                    precise_map[key] = idx
+                    precise_rows.append([addr_str, rule_str, zipcode])
+                    rules_by_addr.setdefault(addr_str, []).append(idx)
+                elif zipcode < precise_rows[idx][2] and Rule(rule_str, head_addr_str).is_single_no():
+                    precise_rows[idx][2] = zipcode
+
+                for gkey in gradual_keys:
+                    stored = gradual_updates.get(gkey)
+                    if stored is None:
+                        if has_gradual:
+                            existing = self.cur.execute(
+                                'select zipcode from gradual where addr_str = ?;', (gkey,)
+                            ).fetchone()
+                            gradual_updates[gkey] = (
+                                get_common_part(existing[0], zipcode)
+                                if existing is not None else zipcode
+                            )
+                        else:
+                            gradual_updates[gkey] = zipcode
+                    elif not zipcode.startswith(stored):
+                        gradual_updates[gkey] = get_common_part(stored, zipcode)
+
+            if precise_rows:
+                self.cur.executemany('insert into precise values (?, ?, ?);', precise_rows)
+            if gradual_updates:
+                self.cur.executemany('replace into gradual values (?, ?);', gradual_updates.items())
+            if rules_by_addr:
+                compiled_rows = [
+                    (
+                        addr_str,
+                        RuleSet.compile(
+                            addr_str,
+                            [(precise_rows[i][1], precise_rows[i][2]) for i in idxs],
+                            head_tokens_by_addr.get(addr_str),
+                        ),
+                    )
+                    for addr_str, idxs in rules_by_addr.items()
+                ]
+                self.cur.executemany('replace into compiled values (?, ?);', compiled_rows)
+
+        else:
+
+            # a dict keeps the order
+            head_addr_strs = {}
+            for row in csv.reader(lines_iter):
+                zipcode = row[0]
+                head_addr_str = ''.join(row[1:-1])
+                tail_rule_str = row[-1]
+
+                head_info = head_cache.get(head_addr_str)
+                if head_info is None:
+                    head_info = head_cache[head_addr_str] = Directory._build_head_info(head_addr_str)
+                    addr_str, tokens, _ = head_info
+                    if '-' not in addr_str:
+                        head_tokens_by_addr[addr_str] = tokens
+
+                addr_str, _, gradual_keys = head_info
+                rule_str = head_addr_str+tail_rule_str
+                is_new = self.put_precise(addr_str, rule_str, zipcode)
+                if not is_new and Rule(rule_str, head_addr_str).is_single_no():
+                    self.cur.execute('''
+                        update precise
+                        set    zipcode = min(zipcode, ?)
+                        where  addr_str = ? and rule_str = ?;
+                    ''', (zipcode, addr_str, rule_str))
+
+                for gkey in gradual_keys:
+                    stored = gradual_updates.get(gkey)
+                    if stored is None:
+                        existing = self.cur.execute(
+                            'select zipcode from gradual where addr_str = ?;', (gkey,)
+                        ).fetchone()
+                        gradual_updates[gkey] = (
+                            get_common_part(existing[0], zipcode)
+                            if existing is not None else zipcode
+                        )
+                    elif not zipcode.startswith(stored):
+                        gradual_updates[gkey] = get_common_part(stored, zipcode)
+
+                head_addr_strs[addr_str] = None
+
+            if gradual_updates:
+                self.cur.executemany('replace into gradual values (?, ?);', gradual_updates.items())
+            self.compile_rules(head_addr_strs, head_tokens_by_addr)
 
     @within_a_transaction
     def load_override_csv(self, override_csv_lines):
@@ -1115,7 +1602,7 @@ class Directory:
                     rule_sets.clear()
                 rule_sets[addr_str] = rule_set
 
-        if isinstance(rule_set, str):
+        if type(rule_set) is str and rule_set[0] == '[':
             rule_set = rule_sets[addr_str] = RuleSet(rule_set)
 
         return rule_set
@@ -1201,32 +1688,33 @@ class Directory:
             ):
                 continue
 
+            village_unit = village[Address.UNIT]
             is_too_short = (
-                village[Address.UNIT] in ('村', '里') and
+                village_unit in ('村', '里') and
                 len(village[Address.NAME]) == 1
             )
-            village_str = ''.join(village)
-            rest_str = ''.join(''.join(token) for token in tokens[k:])
 
             if (
                 # e.g., 頂街 and 里1鄰, or 大里 and 里1鄰
                 rest[Address.NAME][:1] in ('村', '里') and (
                     is_too_short or
-                    village[Address.UNIT] in ('街', '路', '段', '巷', '弄', '鄉', '鎮', '市')
+                    village_unit in ('街', '路', '段', '巷', '弄', '鄉', '鎮', '市')
                 )
             ):
                 len_rest_of_village = 1
             elif (
                 # e.g., 五里 and 林里, but not 大里 and 路中里 of 大里路中里巷
                 is_too_short and
-                village_str not in ('東村', '西村') and
+                not (village_unit == '村' and village[Address.NAME] in ('東', '西')) and
                 rest[Address.UNIT] in ('村', '里') and
-                rest[Address.NAME][:1] not in tuple('街路段巷弄')
+                rest[Address.NAME][:1] not in ('街', '路', '段', '巷', '弄')
             ):
                 len_rest_of_village = len(''.join(rest))
             else:
                 continue
 
+            village_str = ''.join(village)
+            rest_str = ''.join(''.join(token) for token in tokens[k:])
             village_str += rest_str[:len_rest_of_village]
             if len(village_str) > Directory.MAX_VILLAGE_LEN:
                 continue
@@ -1437,10 +1925,13 @@ class Directory:
                 )
                 rule_set = self.get_rule_set(road_addr_str, area_str)
                 if rule_set is not None:
-                    zipcodes.update(
-                        rule.zipcode for rule in rule_set.rules
-                        if rule.flags & CompiledRule.IS_RANGE
-                    )
+                    if type(rule_set) is str:
+                        zipcodes.add(rule_set)
+                    else:
+                        zipcodes.update(
+                            rule.zipcode for rule in rule_set.rules
+                            if rule.flags & CompiledRule.IS_RANGE
+                        )
 
             if len(zipcodes) == 1:
                 return zipcodes.pop()
@@ -1449,23 +1940,41 @@ class Directory:
 
     def find_tokens(self, tokens):
 
-        tokens = list(tokens)
         len_tokens = len(tokens)
-        area_str = Directory.get_area_str(tokens)
+
+        # Precompute the flattened prefix of each token length once rather than
+        # joining tokens[:i] on every iteration.
+        prefixes = ['']
+        prefix = ''
+        for no, subno, name, unit in tokens:
+            prefix += name+unit if name else no+subno+unit
+            prefixes.append(prefix)
+
+        if len_tokens > 2 and prefixes[2]:
+            area_rule_sets, area_gradual = self.get_area(prefixes[2])
+        else:
+            area_rule_sets = area_gradual = None
 
         # find the longest head address which doesn't end with a number
         start_len = len_tokens
-        while start_len > 0 and parse_no(tokens[start_len-1]) != (0, 0):
+        while start_len > 0 and tokens[start_len-1][Address.NO] and parse_no(tokens[start_len-1]) != (0, 0):
             start_len -= 1
 
         # The tokens after start_len are numbers, but they may still be a part
         # of the head address, e.g., 鼎金六巷.
         for i in range(len_tokens, 0, -1):
 
-            addr_str = ''.join([''.join(token) for token in tokens[:i]])
+            addr_str = prefixes[i]
             head_addr_str = addr_str
+            head_len = i
+            in_area = area_rule_sets is not None and i >= 2
 
-            rule_set = self.get_rule_set(addr_str, area_str)
+            if in_area:
+                rule_set = area_rule_sets.get(addr_str)
+                if type(rule_set) is str and rule_set[0] == '[':
+                    rule_set = area_rule_sets[addr_str] = RuleSet(rule_set)
+            else:
+                rule_set = self.get_rule_set(addr_str)
 
             # for handling insignificant tokens and redundant unit
             if (
@@ -1476,6 +1985,7 @@ class Directory:
                 rule_set is None
             ):
 
+                tokens = list(tokens)
                 if tokens[3][Address.UNIT] == '號' and not (
                     # 三號路 is tokenized as 3號 and 路; its 3號 isn't a house
                     # number
@@ -1488,31 +1998,47 @@ class Directory:
                     # delete insignificant token (whose unit is 村 or 里)
                     del tokens[2]
 
+                prefix = prefixes[2]
+                prefixes = prefixes[:3]
+                for no, subno, name, unit in tokens[2:]:
+                    prefix += name+unit if name else no+subno+unit
+                    prefixes.append(prefix)
+
                 # the longest head address goes first, e.g., 東一巷
                 for j in range(len(tokens), 2, -1):
-                    head_addr_str = ''.join([''.join(token) for token in tokens[:j]])
-                    rule_set = self.get_rule_set(head_addr_str, area_str)
+                    head_addr_str = prefixes[j]
+                    rule_set = area_rule_sets.get(head_addr_str)
                     if rule_set is not None:
+                        head_len = j
+                        if type(rule_set) is str and rule_set[0] == '[':
+                            rule_set = area_rule_sets[head_addr_str] = RuleSet(rule_set)
                         break
 
             if rule_set is not None:
 
-                zipcode = rule_set.get_zipcode(tokens)
-                if zipcode is not None:
-                    return zipcode
+                if type(rule_set) is str:
+                    # A single plain 全 rule matches any address that continues
+                    # past the head address (whether a house number or a named
+                    # part); a bare road falls through to gradual.
+                    if head_len < len(tokens):
+                        return rule_set
+                else:
+                    zipcode = rule_set.get_zipcode(tokens)
+                    if zipcode is not None:
+                        return zipcode
 
-                # No rule matches a named part after the head address, e.g.,
-                # 仁德路六六東1巷; it is within the ranges of the head address.
-                len_head_tokens = len(rule_set.head_tokens)
-                if (
-                    rule_set.named_part_zipcode and
-                    len_head_tokens < len(tokens) and
-                    parse_no(tokens[len_head_tokens]) == (0, 0) and
-                    len(rule_set.named_part_zipcode) > len(
-                        self.get_gradual_zipcode(head_addr_str, area_str) or ''
-                    )
-                ):
-                    return rule_set.named_part_zipcode
+                    # No rule matches a named part after the head address, e.g.,
+                    # 仁德路六六東1巷; it is within the ranges of the head address.
+                    len_head_tokens = len(rule_set.head_tokens)
+                    if (
+                        len_head_tokens < len(tokens) and
+                        (not tokens[len_head_tokens][Address.NO] or parse_no(tokens[len_head_tokens]) == (0, 0))
+                    ):
+                        named_part_zipcode = rule_set.named_part_zipcode
+                        if named_part_zipcode and len(named_part_zipcode) > len(
+                            (area_gradual.get(head_addr_str) if in_area else self.get_gradual_zipcode(head_addr_str)) or ''
+                        ):
+                            return named_part_zipcode
 
             # A head address ends with a number, e.g., 鼎金六巷, is trusted
             # only if it has its own rules; 中山東路一段276巷 may just be
@@ -1522,14 +2048,26 @@ class Directory:
 
             # If the 村 or 里 was deleted, the head address without it which has
             # rules goes first, e.g., 下橋6巷 of 樹義里下橋6巷 without a number.
-            gzipcode = (
-                rule_set is not None and self.get_gradual_zipcode(head_addr_str, area_str) or
-                self.get_gradual_zipcode(addr_str, area_str)
-            )
+            if in_area:
+                gzipcode = (
+                    rule_set is not None and area_gradual.get(head_addr_str) or
+                    area_gradual.get(addr_str)
+                )
+            else:
+                gzipcode = (
+                    rule_set is not None and self.get_gradual_zipcode(head_addr_str) or
+                    self.get_gradual_zipcode(addr_str)
+                )
             if gzipcode:
                 return gzipcode
 
         return ''
 
-if hasattr(os, 'register_at_fork'): # not on Windows
+if sys.platform == 'darwin':
+    os.register_at_fork(
+        before=Directory._before_fork,
+        after_in_parent=Directory._after_fork_in_parent,
+        after_in_child=Directory._after_fork_in_child,
+    )
+elif hasattr(os, 'register_at_fork'): # not on Windows
     os.register_at_fork(after_in_child=Directory._after_fork_in_child)
