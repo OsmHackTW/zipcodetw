@@ -89,6 +89,26 @@ It works on macOS, but there are some things to know:
 
 ## Changelog
 
+### v0.7.1
+
+1. `zipcodetw.find` is 1.3x to 1.5x faster than v0.7.0 (16x to 35x faster than
+   v0.6.5), and the first call after import is 3x to 5x faster by avoiding
+   `pathlib` and optimizing `find_tokens`, `rejoin_village`, `RuleSet`, and
+   `encode_no`.
+2. Compacted the `compiled` table format (storing single plain `全` rules as
+   plain ZIP code strings, `±UNBOUNDED` as `null`, and reconstructing match
+   orders from `flags`), shrinking `2606_01.db` from 39.4 MB to 26.7 MB and
+   cutting cache memory usage by ~38–41%. `Directory` now checks SQLite
+   `PRAGMA user_version`, so an index from v0.7.0 must be deleted and built
+   again.
+3. Building the index (`python -m zipcodetw.builder`) is ~2.9x faster (~1.0s
+   instead of ~2.9s) by aggregating `gradual` updates in memory, batching
+   SQLite writes, and avoiding redundant tokenization and normalization.
+4. Made queries after `os.fork()` safe on macOS even when Python links the
+   system `/usr/lib/libsqlite3.dylib`: forked children run file-backed queries
+   via a small helper subprocess and read in-memory indexes from a pre-fork
+   snapshot.
+
 ### v0.7.0
 
 1. Updated to the 3+3 v2606.01 data.
