@@ -9,7 +9,6 @@ import threading
 import weakref
 from functools import wraps
 from os.path import dirname, join
-from pathlib import Path
 
 _variants_csv_path = join(dirname(__file__), 'variants.csv')
 
@@ -305,7 +304,14 @@ MAX_SUBNO = (1 << SUBNO_BITS)-1
 UNBOUNDED = 1 << 62
 
 def encode_no(no, subno):
-    return max(min(no << SUBNO_BITS | min(subno, MAX_SUBNO), UNBOUNDED), -UNBOUNDED)
+    if subno > MAX_SUBNO:
+        subno = MAX_SUBNO
+    encoded = (no << SUBNO_BITS) | subno
+    if encoded > UNBOUNDED:
+        return UNBOUNDED
+    if encoded < -UNBOUNDED:
+        return -UNBOUNDED
+    return encoded
 
 class CompiledRule:
     '''A rule which is ready to match, without parsing its string. The index has
@@ -687,17 +693,19 @@ class Rule(Address):
             strict and matched_as == CompiledRule.RELAXED
         )
 
+_UNSET = object()
+
 class RuleSet:
     '''The compiled rules of a head address, in the order of the CSV.'''
 
-    __slots__ = ('head_tokens', 'rules', 'ranges', 'lanes', 'others', 'named_part_zipcode')
+    __slots__ = ('head_tokens', 'rules', 'ranges', 'lanes', 'others', '_named_part_zipcode')
 
     def __init__(self, compiled_str):
 
         head_tokens, fields_list = json.loads(compiled_str)
         self.head_tokens = [tuple(token) for token in head_tokens]
         self.rules = [CompiledRule(*fields) for fields in fields_list]
-        self.named_part_zipcode = self._get_named_part_zipcode()
+        self._named_part_zipcode = _UNSET
 
         # Sort the rules out by the first token after the head address, so an
         # address is only compared with the ones which may match:
@@ -710,14 +718,22 @@ class RuleSet:
         # the ones which don't start with the head address
         self.others = []
 
+        len_head_tokens = len(self.head_tokens)
         for i, rule in enumerate(self.rules):
-            if rule.start != len(self.head_tokens):
+            if rule.start != len_head_tokens:
                 self.others.append((i, rule))
             elif not rule.tokens:
                 self.ranges.append((rule.low, rule.relaxed_high, i, rule))
             else:
                 token = rule.tokens[0]
                 self.lanes.setdefault(token[Address.NO] or token[Address.NAME], []).append((i, rule))
+
+    @property
+    def named_part_zipcode(self):
+        zipcode = self._named_part_zipcode
+        if zipcode is _UNSET:
+            zipcode = self._named_part_zipcode = self._get_named_part_zipcode()
+        return zipcode
 
     @staticmethod
     def compile(head_addr_str, rule_str_zipcode_pairs):
@@ -731,30 +747,65 @@ class RuleSet:
         '''Get the ZIP code of the rule which matches the tokens of an address
         the best, or None.'''
 
-        len_head_tokens = len(self.head_tokens)
-        candidates = list(self.others)
+        best_order = 1 << 30
+        best_i = 0
+        best_zipcode = None
 
+        len_head_tokens = len(self.head_tokens)
         if tokens[:len_head_tokens] == self.head_tokens:
 
             if len(tokens) > len_head_tokens:
                 token = tokens[len_head_tokens]
                 no, subno = parse_no(token)
-                candidates += self.lanes.get(token[Address.NO] or token[Address.NAME], [])
+                lane_rules = self.lanes.get(token[Address.NO] or token[Address.NAME]) if self.lanes else None
             else:
                 no = subno = 0
+                lane_rules = None
 
-            encoded_no = encode_no(no, subno)
-            candidates += [
-                (i, rule) for low, high, i, rule in self.ranges if low <= encoded_no <= high
-            ]
+            # Rules in self.ranges already match head_tokens and have no extra
+            # tokens, so match them directly with the parsed number and in
+            # ascending CSV order (earlier i wins equal orders).
+            if self.ranges:
+                encoded_no = encode_no(no, subno)
+                floor = None
+                for low, relaxed_high, i, rule in self.ranges:
+                    if low <= encoded_no <= relaxed_high:
+                        if not encoded_no and not (rule.flags & CompiledRule.IS_BARE):
+                            continue
+                        if rule.parity is not None and (no & 1) != rule.parity:
+                            continue
+                        floor_range = rule.floor_range
+                        if floor_range is not None:
+                            if floor is None:
+                                floor = get_floor(tokens, len_head_tokens)
+                            fl_low, fl_high = floor_range
+                            if (fl_low is not None and floor < fl_low) or (fl_high is not None and floor > fl_high):
+                                continue
+                        if encoded_no > rule.high:
+                            matched_as = CompiledRule.RELAXED
+                        elif subno and rule.claimed_nos and no in rule.claimed_nos:
+                            matched_as = CompiledRule.CLAIMS_SUBNO
+                        else:
+                            matched_as = CompiledRule.MATCHED
+                        order = rule.orders[matched_as]
+                        if order < best_order:
+                            best_order, best_i, best_zipcode = order, i, rule.zipcode
 
-        best_order, best_zipcode = None, None
-        for i, rule in candidates:
-            matched_as = rule.match(tokens)
-            if matched_as is not None:
-                order = (rule.orders[matched_as], i)
-                if best_order is None or order < best_order:
-                    best_order, best_zipcode = order, rule.zipcode
+            if lane_rules:
+                for i, rule in lane_rules:
+                    matched_as = rule.match(tokens)
+                    if matched_as is not None:
+                        order = rule.orders[matched_as]
+                        if order < best_order or (order == best_order and i < best_i):
+                            best_order, best_i, best_zipcode = order, i, rule.zipcode
+
+        if self.others:
+            for i, rule in self.others:
+                matched_as = rule.match(tokens)
+                if matched_as is not None:
+                    order = rule.orders[matched_as]
+                    if order < best_order or (order == best_order and i < best_i):
+                        best_order, best_i, best_zipcode = order, i, rule.zipcode
 
         return best_zipcode
 
@@ -835,7 +886,14 @@ class Directory:
     def _open(self, read_only):
 
         if read_only:
-            uri = Path(self.db_path).absolute().as_uri()+'?mode=ro'
+            path = os.path.abspath(os.fspath(self.db_path)).replace(os.sep, '/')
+            if path.startswith('//'):
+                uri = f'file:{path}'
+            elif path.startswith('/'):
+                uri = f'file://{path}'
+            else:
+                uri = f'file:///{path}'
+            uri = uri.replace('%', '%25').replace('?', '%3F').replace('#', '%23')+'?mode=ro'
             conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
         else:
             conn = sqlite3.connect(self.db_path, check_same_thread=False)
@@ -1201,32 +1259,33 @@ class Directory:
             ):
                 continue
 
+            village_unit = village[Address.UNIT]
             is_too_short = (
-                village[Address.UNIT] in ('村', '里') and
+                village_unit in ('村', '里') and
                 len(village[Address.NAME]) == 1
             )
-            village_str = ''.join(village)
-            rest_str = ''.join(''.join(token) for token in tokens[k:])
 
             if (
                 # e.g., 頂街 and 里1鄰, or 大里 and 里1鄰
                 rest[Address.NAME][:1] in ('村', '里') and (
                     is_too_short or
-                    village[Address.UNIT] in ('街', '路', '段', '巷', '弄', '鄉', '鎮', '市')
+                    village_unit in ('街', '路', '段', '巷', '弄', '鄉', '鎮', '市')
                 )
             ):
                 len_rest_of_village = 1
             elif (
                 # e.g., 五里 and 林里, but not 大里 and 路中里 of 大里路中里巷
                 is_too_short and
-                village_str not in ('東村', '西村') and
+                not (village_unit == '村' and village[Address.NAME] in ('東', '西')) and
                 rest[Address.UNIT] in ('村', '里') and
-                rest[Address.NAME][:1] not in tuple('街路段巷弄')
+                rest[Address.NAME][:1] not in ('街', '路', '段', '巷', '弄')
             ):
                 len_rest_of_village = len(''.join(rest))
             else:
                 continue
 
+            village_str = ''.join(village)
+            rest_str = ''.join(''.join(token) for token in tokens[k:])
             village_str += rest_str[:len_rest_of_village]
             if len(village_str) > Directory.MAX_VILLAGE_LEN:
                 continue
@@ -1449,23 +1508,40 @@ class Directory:
 
     def find_tokens(self, tokens):
 
-        tokens = list(tokens)
         len_tokens = len(tokens)
-        area_str = Directory.get_area_str(tokens)
+
+        # Precompute the flattened prefix of each token length once rather than
+        # joining tokens[:i] on every iteration.
+        prefixes = ['']
+        prefix = ''
+        for no, subno, name, unit in tokens:
+            prefix += name+unit if name else no+subno+unit
+            prefixes.append(prefix)
+
+        if len_tokens > 2 and prefixes[2]:
+            area_rule_sets, area_gradual = self.get_area(prefixes[2])
+        else:
+            area_rule_sets = area_gradual = None
 
         # find the longest head address which doesn't end with a number
         start_len = len_tokens
-        while start_len > 0 and parse_no(tokens[start_len-1]) != (0, 0):
+        while start_len > 0 and tokens[start_len-1][Address.NO] and parse_no(tokens[start_len-1]) != (0, 0):
             start_len -= 1
 
         # The tokens after start_len are numbers, but they may still be a part
         # of the head address, e.g., 鼎金六巷.
         for i in range(len_tokens, 0, -1):
 
-            addr_str = ''.join([''.join(token) for token in tokens[:i]])
+            addr_str = prefixes[i]
             head_addr_str = addr_str
+            in_area = area_rule_sets is not None and i >= 2
 
-            rule_set = self.get_rule_set(addr_str, area_str)
+            if in_area:
+                rule_set = area_rule_sets.get(addr_str)
+                if type(rule_set) is str:
+                    rule_set = area_rule_sets[addr_str] = RuleSet(rule_set)
+            else:
+                rule_set = self.get_rule_set(addr_str)
 
             # for handling insignificant tokens and redundant unit
             if (
@@ -1476,6 +1552,7 @@ class Directory:
                 rule_set is None
             ):
 
+                tokens = list(tokens)
                 if tokens[3][Address.UNIT] == '號' and not (
                     # 三號路 is tokenized as 3號 and 路; its 3號 isn't a house
                     # number
@@ -1488,11 +1565,19 @@ class Directory:
                     # delete insignificant token (whose unit is 村 or 里)
                     del tokens[2]
 
+                prefix = prefixes[2]
+                prefixes = prefixes[:3]
+                for no, subno, name, unit in tokens[2:]:
+                    prefix += name+unit if name else no+subno+unit
+                    prefixes.append(prefix)
+
                 # the longest head address goes first, e.g., 東一巷
                 for j in range(len(tokens), 2, -1):
-                    head_addr_str = ''.join([''.join(token) for token in tokens[:j]])
-                    rule_set = self.get_rule_set(head_addr_str, area_str)
+                    head_addr_str = prefixes[j]
+                    rule_set = area_rule_sets.get(head_addr_str)
                     if rule_set is not None:
+                        if type(rule_set) is str:
+                            rule_set = area_rule_sets[head_addr_str] = RuleSet(rule_set)
                         break
 
             if rule_set is not None:
@@ -1505,14 +1590,14 @@ class Directory:
                 # 仁德路六六東1巷; it is within the ranges of the head address.
                 len_head_tokens = len(rule_set.head_tokens)
                 if (
-                    rule_set.named_part_zipcode and
                     len_head_tokens < len(tokens) and
-                    parse_no(tokens[len_head_tokens]) == (0, 0) and
-                    len(rule_set.named_part_zipcode) > len(
-                        self.get_gradual_zipcode(head_addr_str, area_str) or ''
-                    )
+                    (not tokens[len_head_tokens][Address.NO] or parse_no(tokens[len_head_tokens]) == (0, 0))
                 ):
-                    return rule_set.named_part_zipcode
+                    named_part_zipcode = rule_set.named_part_zipcode
+                    if named_part_zipcode and len(named_part_zipcode) > len(
+                        (area_gradual.get(head_addr_str) if in_area else self.get_gradual_zipcode(head_addr_str)) or ''
+                    ):
+                        return named_part_zipcode
 
             # A head address ends with a number, e.g., 鼎金六巷, is trusted
             # only if it has its own rules; 中山東路一段276巷 may just be
@@ -1522,10 +1607,16 @@ class Directory:
 
             # If the 村 or 里 was deleted, the head address without it which has
             # rules goes first, e.g., 下橋6巷 of 樹義里下橋6巷 without a number.
-            gzipcode = (
-                rule_set is not None and self.get_gradual_zipcode(head_addr_str, area_str) or
-                self.get_gradual_zipcode(addr_str, area_str)
-            )
+            if in_area:
+                gzipcode = (
+                    rule_set is not None and area_gradual.get(head_addr_str) or
+                    area_gradual.get(addr_str)
+                )
+            else:
+                gzipcode = (
+                    rule_set is not None and self.get_gradual_zipcode(head_addr_str) or
+                    self.get_gradual_zipcode(addr_str)
+                )
             if gzipcode:
                 return gzipcode
 
