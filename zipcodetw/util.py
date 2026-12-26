@@ -249,8 +249,7 @@ class Address:
         return s
 
     @staticmethod
-    def tokenize(addr_str):
-        s = Address.normalize(addr_str)
+    def _tokenize_normalized(s):
         if '樓之' in s:
             s = Address.NO_AFTER_FLOOR_RE.sub('', s)
         # The - of a basement floor is added after the normalization, which
@@ -258,6 +257,10 @@ class Address:
         if '地下' in s:
             s = Address.BASEMENT_FLOOR_RE.sub('-', s)
         return Address.TOKEN_RE.findall(s)
+
+    @staticmethod
+    def tokenize(addr_str):
+        return Address._tokenize_normalized(Address.normalize(addr_str))
 
     def __init__(self, addr_str):
         self.tokens = Address.tokenize(addr_str)
@@ -471,23 +474,32 @@ class Rule(Address):
         return (floor_range, rule_str[:m.start()])
 
     @staticmethod
-    def part(rule_str, head_addr_str=''):
+    def _part(rule_str, head_addr_str='', head_normalized=False):
 
         rule_str = Address.normalize(rule_str)
 
         # The head address is kept as is; it may contain the characters which
         # look like the rule tokens, e.g., 十全二路.
-        head_addr_str = Address.normalize(head_addr_str)
-        if rule_str.startswith(head_addr_str):
-            rule_str = rule_str[len(head_addr_str):]
-        else:
-            head_addr_str = ''
+        if head_addr_str:
+            if not head_normalized:
+                head_addr_str = Address.normalize(head_addr_str)
+            if rule_str.startswith(head_addr_str):
+                rule_str = rule_str[len(head_addr_str):]
+            else:
+                head_addr_str = ''
+
+        if rule_str == '全':
+            return ({'全'}, None, head_addr_str, '')
 
         # the number of the upper bound may be omitted, e.g., 7之1號至之10號
-        rule_str = Rule.OMITTED_NO_RE.sub(r'\1\2\1', rule_str)
+        if '號至之' in rule_str:
+            rule_str = Rule.OMITTED_NO_RE.sub(r'\1\2\1', rule_str)
 
         # The floor condition has its own 以上, 以下 or 至.
-        floor_range, rule_str = Rule.part_floor_range(rule_str)
+        if '樓' in rule_str:
+            floor_range, rule_str = Rule.part_floor_range(rule_str)
+        else:
+            floor_range = None
 
         rule_tokens = set()
 
@@ -509,11 +521,38 @@ class Rule(Address):
 
         addr_str = Rule.RULE_TOKEN_RE.sub(extract, rule_str)
 
+        return (rule_tokens, floor_range, head_addr_str, addr_str)
+
+    @staticmethod
+    def part(rule_str, head_addr_str=''):
+        rule_tokens, floor_range, head_addr_str, addr_str = Rule._part(rule_str, head_addr_str)
         return (rule_tokens, floor_range, head_addr_str+addr_str)
 
-    def __init__(self, rule_str, head_addr_str=''):
-        self.rule_tokens, self.floor_range, addr_str = Rule.part(rule_str, head_addr_str)
-        super().__init__(addr_str)
+    def __init__(self, rule_str, head_addr_str='', *, head_tokens=None, head_normalized=False):
+        self.rule_tokens, self.floor_range, matched_head, tail_addr_str = Rule._part(
+            rule_str, head_addr_str, head_normalized
+        )
+        needs_renormalize = (
+            '附號全' in self.rule_tokens or
+            '附' in tail_addr_str or '臨' in tail_addr_str or '第' in tail_addr_str
+        )
+        if (
+            head_tokens and
+            not needs_renormalize and
+            matched_head == head_addr_str and
+            head_tokens[-1][Address.UNIT] in ('路', '街', '段', '巷', '弄') and
+            (not tail_addr_str or tail_addr_str[0].isdecimal())
+        ):
+            self.tokens = (
+                head_tokens+Address._tokenize_normalized(tail_addr_str)
+                if tail_addr_str else list(head_tokens)
+            )
+        else:
+            addr_str = matched_head+tail_addr_str
+            self.tokens = (
+                Address.tokenize(addr_str)
+                if needs_renormalize else Address._tokenize_normalized(addr_str)
+            )
 
     def __repr__(self):
         return f'Rule({self.flat()+"".join(self.rule_tokens)!r})'
@@ -642,46 +681,59 @@ class Rule(Address):
 
         last_pos = self.get_last_pos()
         len_head_tokens = len(head_tokens)
+        head_tokens_list = head_tokens if isinstance(head_tokens, list) else list(head_tokens)
 
         start = len_head_tokens
         if (
             last_pos < len_head_tokens-1 or
-            self.tokens[:len_head_tokens] != list(head_tokens) or
+            self.tokens[:len_head_tokens] != head_tokens_list or
             # its last token may not be equal, see CompiledRule.match
             (last_pos == len_head_tokens-1 and self.is_single_no())
         ):
             start = 0
 
-        names_subno = any('附號' in rule_token for rule_token in self.rule_tokens)
-        claimed_nos = sorted({
-            no for no, subno in (self.parse(-1), self.parse(-2)) if subno or names_subno
-        })
+        rule_tokens = self.rule_tokens
+        names_subno = any('附號' in rule_token for rule_token in rule_tokens)
+        if names_subno:
+            claimed_nos = sorted({self.parse(-1)[0], self.parse(-2)[0]})
+        else:
+            tokens = self.tokens
+            n_tokens = len(tokens)
+            if (n_tokens >= 1 and tokens[-1][Address.SUBNO]) or (n_tokens >= 2 and tokens[-2][Address.SUBNO]):
+                claimed_nos = sorted({
+                    no for no, subno in (self.parse(-1), self.parse(-2)) if subno
+                })
+            else:
+                claimed_nos = []
 
         parity = None
         low, high, relaxed_high = self.get_no_range()
-        if '單' in self.rule_tokens:
+        if '單' in rule_tokens:
             parity = 1
-        if '雙' in self.rule_tokens:
+        if '雙' in rule_tokens:
             parity = 0
 
         flags = 0
-        if not self.rule_tokens:
+        if not rule_tokens:
             flags |= CompiledRule.IS_BARE
         elif not self.is_of_a_no():
             flags |= CompiledRule.IS_RANGE
-        if self.rule_tokens == {'全'} and self.floor_range is None:
+        if rule_tokens == {'全'} and self.floor_range is None:
             flags |= CompiledRule.IS_WHOLE
+
+        pos_bits = 1023-min(last_pos+1, 1023)
+        no_bound = int(last_pos >= len(self.tokens)-1)
+        relaxed_rank = self.get_relaxed_rank()
+        order_claims = ((Rule.MATCHED << 10 | pos_bits) << 2 | Rule.CLAIMS_SUBNO) << 1 | no_bound
+        order_matched = ((Rule.MATCHED << 10 | pos_bits) << 2 | Rule.MATCHED) << 1 | no_bound
+        relaxed_top = relaxed_rank if relaxed_rank > Rule.MATCHED else Rule.MATCHED
+        order_relaxed = ((relaxed_top << 10 | pos_bits) << 2 | relaxed_rank) << 1 | no_bound
 
         return [
             start, last_pos, self.tokens[start:last_pos+1], parity,
             low, high, relaxed_high,
             claimed_nos, self.floor_range, flags,
-            [
-                0,
-                self.get_order(Rule.CLAIMS_SUBNO),
-                self.get_order(Rule.MATCHED),
-                self.get_order(self.get_relaxed_rank()),
-            ],
+            [0, order_claims, order_matched, order_relaxed],
             zipcode,
         ]
 
@@ -737,10 +789,15 @@ class RuleSet:
         return zipcode
 
     @staticmethod
-    def compile(head_addr_str, rule_str_zipcode_pairs):
-        head_tokens = Address.tokenize(head_addr_str)
+    def compile(head_addr_str, rule_str_zipcode_pairs, head_tokens=None):
+        head_normalized = head_tokens is not None
+        if head_tokens is None:
+            head_tokens = Address.tokenize(head_addr_str)
         return json.dumps([head_tokens, [
-            Rule(rule_str, head_addr_str).compile(zipcode, head_tokens)
+            Rule(
+                rule_str, head_addr_str,
+                head_tokens=head_tokens, head_normalized=head_normalized,
+            ).compile(zipcode, head_tokens)
             for rule_str, zipcode in rule_str_zipcode_pairs
         ]], ensure_ascii=False, separators=(',', ':'))
 
@@ -1172,9 +1229,10 @@ class Directory:
             ) without rowid;
         ''')
 
-    def compile_rules(self, addr_strs):
+    def compile_rules(self, addr_strs, head_tokens_by_addr=None):
         '''Compile the rules of the head addresses again.'''
 
+        compiled_rows = []
         for addr_str in addr_strs:
             self.cur.execute('''
                 select   rule_str, zipcode
@@ -1183,9 +1241,13 @@ class Directory:
                 -- The rules may overlap; keep them in the order of the CSV.
                 order by rowid;
             ''', (addr_str,))
-            self.cur.execute('replace into compiled values (?, ?);', (
-                addr_str, RuleSet.compile(addr_str, self.cur.fetchall())
+            head_tokens = head_tokens_by_addr.get(addr_str) if head_tokens_by_addr else None
+            compiled_rows.append((
+                addr_str, RuleSet.compile(addr_str, self.cur.fetchall(), head_tokens)
             ))
+
+        if compiled_rows:
+            self.cur.executemany('replace into compiled values (?, ?);', compiled_rows)
 
     def put_precise(self, addr_str, rule_str, zipcode):
 
@@ -1218,14 +1280,29 @@ class Directory:
 
         return self.cur.rowcount
 
+    @staticmethod
+    def _build_head_info(head_addr_str):
+        tokens = Address.tokenize(head_addr_str)
+        parts = [name+unit if name else no+subno+unit for no, subno, name, unit in tokens]
+        addr_str = ''.join(parts)
+        len_tokens = len(parts)
+        gradual_keys = [
+            ''.join(parts[f:l+1])
+            for f in range(len_tokens)
+            for l in range(f, len_tokens)
+        ]
+        if len_tokens >= 3:
+            gradual_keys.append(parts[0]+parts[2])
+        return (addr_str, tokens, tuple(dict.fromkeys(gradual_keys)))
+
     def put(self, head_addr_str, tail_rule_str, zipcode):
 
-        addr = Address(head_addr_str)
+        addr_str, _, gradual_keys = Directory._build_head_info(head_addr_str)
 
         # (a, b, c)
 
         rule_str = head_addr_str+tail_rule_str
-        is_new = self.put_precise(addr.flat(), rule_str, zipcode)
+        is_new = self.put_precise(addr_str, rule_str, zipcode)
 
         # The post office gives several ZIP codes to a same rule. Its API gives
         # the smallest one of a single number, e.g., 大同路55號; otherwise the
@@ -1235,23 +1312,13 @@ class Directory:
                 update precise
                 set    zipcode = min(zipcode, ?)
                 where  addr_str = ? and rule_str = ?;
-            ''', (zipcode, addr.flat(), rule_str))
+            ''', (zipcode, addr_str, rule_str))
 
         # (a, b, c) -> (a,); (a, b); (a, b, c); (b,); (b, c); (c,)
+        for key in gradual_keys:
+            self.put_gradual(key, zipcode)
 
-        len_tokens = len(addr)
-        for f in range(len_tokens):
-            for l in range(f, len_tokens):
-                self.put_gradual(
-                    addr.flat(f, l+1),
-                    zipcode
-                )
-
-        if len_tokens >= 3:
-            # (a, b, c, d) -> (a, c)
-            self.put_gradual(addr.pick_to_flat(0, 2), zipcode)
-
-        return addr.flat()
+        return addr_str
 
     def within_a_transaction(method):
 
@@ -1293,17 +1360,125 @@ class Directory:
         lines_iter = iter(chp_csv_lines)
         next(lines_iter)
 
-        # a dict keeps the order
-        head_addr_strs = {}
-        for row in csv.reader(lines_iter):
+        was_empty = self.cur.execute('select 1 from precise limit 1;').fetchone() is None
+        has_gradual = (
+            not was_empty or
+            self.cur.execute('select 1 from gradual limit 1;').fetchone() is not None
+        )
 
-            head_addr_strs[self.put(
-                ''.join(row[1:-1]),
-                row[-1],
-                row[0],
-            )] = None
+        head_cache = {}
+        head_tokens_by_addr = {}
+        gradual_updates = {}
+        get_common_part = Directory.get_common_part
 
-        self.compile_rules(head_addr_strs)
+        if was_empty:
+
+            precise_map = {}
+            precise_rows = []
+            rules_by_addr = {}
+
+            for row in csv.reader(lines_iter):
+                zipcode = row[0]
+                head_addr_str = ''.join(row[1:-1])
+                tail_rule_str = row[-1]
+
+                head_info = head_cache.get(head_addr_str)
+                if head_info is None:
+                    head_info = head_cache[head_addr_str] = Directory._build_head_info(head_addr_str)
+                    addr_str, tokens, _ = head_info
+                    if '-' not in addr_str:
+                        head_tokens_by_addr[addr_str] = tokens
+
+                addr_str, _, gradual_keys = head_info
+                rule_str = head_addr_str+tail_rule_str
+                key = (addr_str, rule_str)
+                idx = precise_map.get(key)
+                if idx is None:
+                    idx = len(precise_rows)
+                    precise_map[key] = idx
+                    precise_rows.append([addr_str, rule_str, zipcode])
+                    rules_by_addr.setdefault(addr_str, []).append(idx)
+                elif zipcode < precise_rows[idx][2] and Rule(rule_str, head_addr_str).is_single_no():
+                    precise_rows[idx][2] = zipcode
+
+                for gkey in gradual_keys:
+                    stored = gradual_updates.get(gkey)
+                    if stored is None:
+                        if has_gradual:
+                            existing = self.cur.execute(
+                                'select zipcode from gradual where addr_str = ?;', (gkey,)
+                            ).fetchone()
+                            gradual_updates[gkey] = (
+                                get_common_part(existing[0], zipcode)
+                                if existing is not None else zipcode
+                            )
+                        else:
+                            gradual_updates[gkey] = zipcode
+                    elif not zipcode.startswith(stored):
+                        gradual_updates[gkey] = get_common_part(stored, zipcode)
+
+            if precise_rows:
+                self.cur.executemany('insert into precise values (?, ?, ?);', precise_rows)
+            if gradual_updates:
+                self.cur.executemany('replace into gradual values (?, ?);', gradual_updates.items())
+            if rules_by_addr:
+                compiled_rows = [
+                    (
+                        addr_str,
+                        RuleSet.compile(
+                            addr_str,
+                            [(precise_rows[i][1], precise_rows[i][2]) for i in idxs],
+                            head_tokens_by_addr.get(addr_str),
+                        ),
+                    )
+                    for addr_str, idxs in rules_by_addr.items()
+                ]
+                self.cur.executemany('replace into compiled values (?, ?);', compiled_rows)
+
+        else:
+
+            # a dict keeps the order
+            head_addr_strs = {}
+            for row in csv.reader(lines_iter):
+                zipcode = row[0]
+                head_addr_str = ''.join(row[1:-1])
+                tail_rule_str = row[-1]
+
+                head_info = head_cache.get(head_addr_str)
+                if head_info is None:
+                    head_info = head_cache[head_addr_str] = Directory._build_head_info(head_addr_str)
+                    addr_str, tokens, _ = head_info
+                    if '-' not in addr_str:
+                        head_tokens_by_addr[addr_str] = tokens
+
+                addr_str, _, gradual_keys = head_info
+                rule_str = head_addr_str+tail_rule_str
+                is_new = self.put_precise(addr_str, rule_str, zipcode)
+                if not is_new and Rule(rule_str, head_addr_str).is_single_no():
+                    self.cur.execute('''
+                        update precise
+                        set    zipcode = min(zipcode, ?)
+                        where  addr_str = ? and rule_str = ?;
+                    ''', (zipcode, addr_str, rule_str))
+
+                for gkey in gradual_keys:
+                    stored = gradual_updates.get(gkey)
+                    if stored is None:
+                        existing = self.cur.execute(
+                            'select zipcode from gradual where addr_str = ?;', (gkey,)
+                        ).fetchone()
+                        gradual_updates[gkey] = (
+                            get_common_part(existing[0], zipcode)
+                            if existing is not None else zipcode
+                        )
+                    elif not zipcode.startswith(stored):
+                        gradual_updates[gkey] = get_common_part(stored, zipcode)
+
+                head_addr_strs[addr_str] = None
+
+            if gradual_updates:
+                self.cur.executemany('replace into gradual values (?, ?);', gradual_updates.items())
+            self.compile_rules(head_addr_strs, head_tokens_by_addr)
 
     @within_a_transaction
     def load_override_csv(self, override_csv_lines):
