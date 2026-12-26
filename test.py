@@ -2418,12 +2418,38 @@ def test_directory_without_index(tmp_path):
         Directory(str(db_path)).find('臺北市')
     assert not db_path.exists()
 
-    # an index of an older version
+    # an index of an older version (no compiled table, or an older user_version)
     conn = sqlite3.connect(db_path)
     conn.execute('create table precise (addr_str text, rule_str text, zipcode text);')
     conn.close()
     with pytest.raises(RuntimeError, match='zipcodetw.builder'):
         Directory(str(db_path)).find('臺北市')
+
+    conn = sqlite3.connect(db_path)
+    conn.execute('create table compiled (addr_str text primary key, rules text) without rowid;')
+    conn.close()
+    with pytest.raises(RuntimeError, match='zipcodetw.builder'):
+        Directory(str(db_path)).find('臺北市')
+
+def test_directory_single_whole_rule_with_sub_lane():
+
+    header = 'ZIPCODE,CITY,AREA,ROAD,SCOOP\n'
+    dir_ = Directory(':memory:', keep_alive=True)
+    dir_.load_chp_csv(io.StringIO(
+        header+
+        '110001,臺北市,信義區,甲路,全\n'+
+        '110002,臺北市,信義區,甲路1巷,全\n'
+    ))
+    try:
+        # bare road falls through to gradual common prefix
+        assert dir_.find('臺北市信義區甲路') == '11000'
+        # house number and named part match the road's 全 rule
+        assert dir_.find('臺北市信義區甲路5號') == '110001'
+        assert dir_.find('臺北市信義區甲路文中巷') == '110001'
+        # the sub-lane matches its own 全 rule
+        assert dir_.find('臺北市信義區甲路1巷5號') == '110002'
+    finally:
+        dir_.close()
 
 def test_directory_limits_cache(tmp_path, monkeypatch):
 

@@ -327,6 +327,8 @@ class CompiledRule:
     # it covers the numbers after its tokens, e.g., 單 1號至 9號 or 全, but not
     # 156號 or 1附號, which are about a single number
     IS_RANGE = 4
+    NO_BOUND = 8 # it has no bound, e.g., 全 or 單全
+    RELAXED_RANK_SHIFT = 4 # bits 4..5 store Rule.get_relaxed_rank() (1..3)
 
     # what a rule matches as
     CLAIMS_SUBNO, MATCHED, RELAXED = 1, 2, 3
@@ -350,15 +352,31 @@ class CompiledRule:
         'zipcode',
     )
 
-    def __init__(self, *fields):
-        (
-            self.start, self.last_pos, tokens, self.parity,
-            self.low, self.high, self.relaxed_high,
-            self.claimed_nos, self.floor_range, self.flags, self.orders,
-            self.zipcode,
-        ) = fields
+    def __init__(self, zipcode, parity, low, high, relaxed_high, flags,
+                 start, last_pos, tokens=(), claimed_nos=(), floor_range=None):
+        self.zipcode = zipcode
+        self.parity = parity
+        self.low = -UNBOUNDED if low is None else low
+        self.high = UNBOUNDED if high is None else high
+        self.relaxed_high = UNBOUNDED if relaxed_high is None else relaxed_high
+        self.flags = flags
+        self.start = start
+        self.last_pos = last_pos
         # JSON has no tuple
-        self.tokens = [tuple(token) for token in tokens]
+        self.tokens = [tuple(token) for token in tokens] if tokens else []
+        self.claimed_nos = claimed_nos
+        self.floor_range = floor_range
+
+        pos_bits = 1023-min(last_pos+1, 1023)
+        no_bound = 1 if (flags & CompiledRule.NO_BOUND) else 0
+        relaxed_rank = flags >> CompiledRule.RELAXED_RANK_SHIFT
+        relaxed_top = relaxed_rank if relaxed_rank > Rule.MATCHED else Rule.MATCHED
+        self.orders = (
+            0,
+            ((Rule.MATCHED << 10 | pos_bits) << 2 | Rule.CLAIMS_SUBNO) << 1 | no_bound,
+            ((Rule.MATCHED << 10 | pos_bits) << 2 | Rule.MATCHED) << 1 | no_bound,
+            ((relaxed_top << 10 | pos_bits) << 2 | relaxed_rank) << 1 | no_bound,
+        )
 
     def match(self, tokens):
         '''Return what it matches the tokens of an address as, or None. The
@@ -720,21 +738,28 @@ class Rule(Address):
             flags |= CompiledRule.IS_RANGE
         if rule_tokens == {'全'} and self.floor_range is None:
             flags |= CompiledRule.IS_WHOLE
+        if last_pos >= len(self.tokens)-1:
+            flags |= CompiledRule.NO_BOUND
+        flags |= self.get_relaxed_rank() << CompiledRule.RELAXED_RANK_SHIFT
 
-        pos_bits = 1023-min(last_pos+1, 1023)
-        no_bound = int(last_pos >= len(self.tokens)-1)
-        relaxed_rank = self.get_relaxed_rank()
-        order_claims = ((Rule.MATCHED << 10 | pos_bits) << 2 | Rule.CLAIMS_SUBNO) << 1 | no_bound
-        order_matched = ((Rule.MATCHED << 10 | pos_bits) << 2 | Rule.MATCHED) << 1 | no_bound
-        relaxed_top = relaxed_rank if relaxed_rank > Rule.MATCHED else Rule.MATCHED
-        order_relaxed = ((relaxed_top << 10 | pos_bits) << 2 | relaxed_rank) << 1 | no_bound
+        low_c = None if low == -UNBOUNDED else low
+        high_c = None if high == UNBOUNDED else high
+        relaxed_high_c = None if relaxed_high == UNBOUNDED else relaxed_high
+        extra_tokens = self.tokens[start:last_pos+1]
+
+        if (
+            len_head_tokens and
+            start == len_head_tokens and
+            last_pos == len_head_tokens-1 and
+            not extra_tokens and
+            not claimed_nos and
+            self.floor_range is None
+        ):
+            return [zipcode, parity, low_c, high_c, relaxed_high_c, flags]
 
         return [
-            start, last_pos, self.tokens[start:last_pos+1], parity,
-            low, high, relaxed_high,
-            claimed_nos, self.floor_range, flags,
-            [0, order_claims, order_matched, order_relaxed],
-            zipcode,
+            zipcode, parity, low_c, high_c, relaxed_high_c, flags,
+            start, last_pos, extra_tokens, claimed_nos, self.floor_range,
         ]
 
     def match(self, addr, strict=False):
@@ -757,12 +782,13 @@ class RuleSet:
 
         head_tokens, fields_list = json.loads(compiled_str)
         self.head_tokens = [tuple(token) for token in head_tokens]
-        self.rules = [CompiledRule(*fields) for fields in fields_list]
+        len_head_tokens = len(self.head_tokens)
+        default_last_pos = len_head_tokens-1
         self._named_part_zipcode = _UNSET
 
         # Sort the rules out by the first token after the head address, so an
         # address is only compared with the ones which may match:
-
+        self.rules = []
         # the ones about the number right after the head address
         self.ranges = []
         # the ones whose next token must have the same number and name, e.g.,
@@ -771,15 +797,21 @@ class RuleSet:
         # the ones which don't start with the head address
         self.others = []
 
-        len_head_tokens = len(self.head_tokens)
-        for i, rule in enumerate(self.rules):
-            if rule.start != len_head_tokens:
-                self.others.append((i, rule))
-            elif not rule.tokens:
+        for i, fields in enumerate(fields_list):
+            if len(fields) == 6:
+                rule = CompiledRule(*fields, len_head_tokens, default_last_pos)
+                self.rules.append(rule)
                 self.ranges.append((rule.low, rule.relaxed_high, i, rule))
             else:
-                token = rule.tokens[0]
-                self.lanes.setdefault(token[Address.NO] or token[Address.NAME], []).append((i, rule))
+                rule = CompiledRule(*fields)
+                self.rules.append(rule)
+                if rule.start != len_head_tokens:
+                    self.others.append((i, rule))
+                elif not rule.tokens:
+                    self.ranges.append((rule.low, rule.relaxed_high, i, rule))
+                else:
+                    token = rule.tokens[0]
+                    self.lanes.setdefault(token[Address.NO] or token[Address.NAME], []).append((i, rule))
 
     @property
     def named_part_zipcode(self):
@@ -793,13 +825,25 @@ class RuleSet:
         head_normalized = head_tokens is not None
         if head_tokens is None:
             head_tokens = Address.tokenize(head_addr_str)
-        return json.dumps([head_tokens, [
+        compiled_rules = [
             Rule(
                 rule_str, head_addr_str,
                 head_tokens=head_tokens, head_normalized=head_normalized,
             ).compile(zipcode, head_tokens)
             for rule_str, zipcode in rule_str_zipcode_pairs
-        ]], ensure_ascii=False, separators=(',', ':'))
+        ]
+        # Most roads (~78%) have a single plain 全 rule; store just the ZIP
+        # code string instead of a full JSON RuleSet.
+        if len(compiled_rules) == 1:
+            rule = compiled_rules[0]
+            if (
+                len(rule) == 6 and
+                rule[1] is None and rule[2] is None and rule[3] is None and rule[4] is None and
+                (rule[5] & CompiledRule.IS_WHOLE) and
+                rule[0] and rule[0][0] != '['
+            ):
+                return rule[0]
+        return json.dumps([head_tokens, compiled_rules], ensure_ascii=False, separators=(',', ':'))
 
     def get_zipcode(self, tokens):
         '''Get the ZIP code of the rule which matches the tokens of an address
@@ -948,12 +992,10 @@ import json, sqlite3, sys
 sys.stdin.reconfigure(encoding='utf-8')
 sys.stdout.reconfigure(encoding='utf-8')
 
-target, mode = sys.argv[1], sys.argv[2]
+target, mode, index_version = sys.argv[1], sys.argv[2], int(sys.argv[3])
 try:
     conn = sqlite3.connect(target, uri=(mode == 'ro'))
-    if mode == 'ro' and not conn.execute(
-        "select 1 from sqlite_master where name = 'compiled';"
-    ).fetchone():
+    if mode == 'ro' and conn.execute('pragma user_version;').fetchone()[0] != index_version:
         conn.close()
         sys.stdout.write(json.dumps({'error': 'OldIndex'}) + '\n')
         sys.stdout.flush()
@@ -985,13 +1027,13 @@ class _SubprocessConnection:
 
     __slots__ = ('_proc',)
 
-    def __init__(self, db_path, read_only=True):
+    def __init__(self, db_path, read_only=True, index_version=0):
         import subprocess
 
         target = _db_path_to_ro_uri(db_path) if read_only else os.fspath(db_path)
         mode = 'ro' if read_only else 'rw'
         self._proc = subprocess.Popen(
-            [sys.executable, '-I', '-c', _SQLITE_HELPER_SCRIPT, target, mode],
+            [sys.executable, '-I', '-c', _SQLITE_HELPER_SCRIPT, target, mode, str(index_version)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             encoding='utf-8',
@@ -1066,6 +1108,10 @@ class Directory:
 
         return str_a[:i]
 
+    # Bump whenever the compiled table format changes so older .db files fail
+    # loudly instead of mis-decoding rules.
+    INDEX_VERSION = 2
+
     # The most areas, e.g., 臺北市信義區, to keep in the memory; the post office
     # has 371.
     MAX_AREAS = 512
@@ -1105,7 +1151,7 @@ class Directory:
     def _open(self, read_only, for_query=False):
 
         if sys.platform == 'darwin' and Directory._in_forked_child and for_query and self.db_path != ':memory:':
-            conn = _SubprocessConnection(self.db_path, read_only=read_only)
+            conn = _SubprocessConnection(self.db_path, read_only=read_only, index_version=Directory.INDEX_VERSION)
             self.conn = conn
             self._finalizer = weakref.finalize(self, conn.close)
             return
@@ -1120,9 +1166,7 @@ class Directory:
         # it is closed with the directory, or at exit
         self._finalizer = weakref.finalize(self, conn.close)
 
-        if read_only and not conn.execute(
-            "select 1 from sqlite_master where name = 'compiled';"
-        ).fetchone():
+        if read_only and conn.execute('pragma user_version;').fetchone()[0] != Directory.INDEX_VERSION:
             self.close()
             raise RuntimeError(
                 f'{self.db_path} is not an index of this version; delete it and '
@@ -1228,6 +1272,8 @@ class Directory:
                 zipcode  text
             ) without rowid;
         ''')
+
+        self.cur.execute(f'pragma user_version = {Directory.INDEX_VERSION};')
 
     def compile_rules(self, addr_strs, head_tokens_by_addr=None):
         '''Compile the rules of the head addresses again.'''
@@ -1556,7 +1602,7 @@ class Directory:
                     rule_sets.clear()
                 rule_sets[addr_str] = rule_set
 
-        if isinstance(rule_set, str):
+        if type(rule_set) is str and rule_set[0] == '[':
             rule_set = rule_sets[addr_str] = RuleSet(rule_set)
 
         return rule_set
@@ -1879,10 +1925,13 @@ class Directory:
                 )
                 rule_set = self.get_rule_set(road_addr_str, area_str)
                 if rule_set is not None:
-                    zipcodes.update(
-                        rule.zipcode for rule in rule_set.rules
-                        if rule.flags & CompiledRule.IS_RANGE
-                    )
+                    if type(rule_set) is str:
+                        zipcodes.add(rule_set)
+                    else:
+                        zipcodes.update(
+                            rule.zipcode for rule in rule_set.rules
+                            if rule.flags & CompiledRule.IS_RANGE
+                        )
 
             if len(zipcodes) == 1:
                 return zipcodes.pop()
@@ -1917,11 +1966,12 @@ class Directory:
 
             addr_str = prefixes[i]
             head_addr_str = addr_str
+            head_len = i
             in_area = area_rule_sets is not None and i >= 2
 
             if in_area:
                 rule_set = area_rule_sets.get(addr_str)
-                if type(rule_set) is str:
+                if type(rule_set) is str and rule_set[0] == '[':
                     rule_set = area_rule_sets[addr_str] = RuleSet(rule_set)
             else:
                 rule_set = self.get_rule_set(addr_str)
@@ -1959,28 +2009,36 @@ class Directory:
                     head_addr_str = prefixes[j]
                     rule_set = area_rule_sets.get(head_addr_str)
                     if rule_set is not None:
-                        if type(rule_set) is str:
+                        head_len = j
+                        if type(rule_set) is str and rule_set[0] == '[':
                             rule_set = area_rule_sets[head_addr_str] = RuleSet(rule_set)
                         break
 
             if rule_set is not None:
 
-                zipcode = rule_set.get_zipcode(tokens)
-                if zipcode is not None:
-                    return zipcode
+                if type(rule_set) is str:
+                    # A single plain 全 rule matches any address that continues
+                    # past the head address (whether a house number or a named
+                    # part); a bare road falls through to gradual.
+                    if head_len < len(tokens):
+                        return rule_set
+                else:
+                    zipcode = rule_set.get_zipcode(tokens)
+                    if zipcode is not None:
+                        return zipcode
 
-                # No rule matches a named part after the head address, e.g.,
-                # 仁德路六六東1巷; it is within the ranges of the head address.
-                len_head_tokens = len(rule_set.head_tokens)
-                if (
-                    len_head_tokens < len(tokens) and
-                    (not tokens[len_head_tokens][Address.NO] or parse_no(tokens[len_head_tokens]) == (0, 0))
-                ):
-                    named_part_zipcode = rule_set.named_part_zipcode
-                    if named_part_zipcode and len(named_part_zipcode) > len(
-                        (area_gradual.get(head_addr_str) if in_area else self.get_gradual_zipcode(head_addr_str)) or ''
+                    # No rule matches a named part after the head address, e.g.,
+                    # 仁德路六六東1巷; it is within the ranges of the head address.
+                    len_head_tokens = len(rule_set.head_tokens)
+                    if (
+                        len_head_tokens < len(tokens) and
+                        (not tokens[len_head_tokens][Address.NO] or parse_no(tokens[len_head_tokens]) == (0, 0))
                     ):
-                        return named_part_zipcode
+                        named_part_zipcode = rule_set.named_part_zipcode
+                        if named_part_zipcode and len(named_part_zipcode) > len(
+                            (area_gradual.get(head_addr_str) if in_area else self.get_gradual_zipcode(head_addr_str)) or ''
+                        ):
+                            return named_part_zipcode
 
             # A head address ends with a number, e.g., 鼎金六巷, is trusted
             # only if it has its own rules; 中山東路一段276巷 may just be
