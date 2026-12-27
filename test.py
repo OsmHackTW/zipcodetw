@@ -1371,8 +1371,14 @@ def test_supplement_csv():
     dir_ = Directory(':memory:', keep_alive=True)
     dir_.load_chp_csv(to_lines(row for row in rows if row[1] in cities))
 
-    # the ones out of Kaohsiung (issue #5)
+    # the ones out of Kaohsiung (issue #5, and OSM's of Hsinchu County)
     others = [
+        ('新竹縣新埔鎮旱坑里1鄰上樟樹林3號', '305', '305048'),
+        ('新竹縣新埔鎮旱坑里3鄰上樟樹林15號', '305', '305048'),
+        ('新竹縣新埔鎮旱坑里2鄰上樟樹林17號', '305', '305048'),
+        ('新竹縣新埔鎮旱坑里6鄰下樟樹林4之1號', '305', '305048'),
+        ('新竹縣芎林鄉上山村2鄰文山路542號', '307', '307003'),
+        ('新竹縣芎林鄉文山路540號', '307', '307'),
         ('臺中市西區忠誠里2鄰臺灣大道二段575號', '403', '403020'),
         ('臺中市西區臺灣大道二段579號', '403', '403'),
         ('南投縣集集鎮集集里10鄰初中四街22號', '552', '552004'),
